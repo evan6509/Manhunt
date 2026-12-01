@@ -11,7 +11,10 @@ import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** One hunt per world; only minute snapshots, never live movement, are saved. */
@@ -21,7 +24,11 @@ final class ManhuntState extends SavedData {
             Hunt.CODEC.optionalFieldOf("hunt").forGetter(state -> state.hunt),
             Codec.BOOL.optionalFieldOf("locator_bar_before_hunt").forGetter(state -> state.locatorBarBeforeHunt),
             UUIDUtil.CODEC.optionalFieldOf("world_id").forGetter(state -> Optional.of(state.worldId)),
-            Completion.CODEC.optionalFieldOf("completed_run").forGetter(state -> state.completedRun)
+            Completion.CODEC.optionalFieldOf("completed_run").forGetter(state -> state.completedRun),
+            Codec.BOOL.optionalFieldOf("linked_transfer_pending", false).forGetter(state -> state.linkedTransferPending),
+            Codec.STRING.optionalFieldOf("linked_death_generation").forGetter(state -> state.linkedDeathGeneration),
+            UUIDUtil.CODEC.listOf().optionalFieldOf("excluded_dragon_defeats", List.of())
+                    .forGetter(state -> List.copyOf(state.excludedDragonDefeats))
     ).apply(instance, ManhuntState::new));
     private static final SavedDataType<ManhuntState> TYPE = new SavedDataType<>(
             Identifier.fromNamespaceAndPath("manhunt", "state"), ManhuntState::new, CODEC, null);
@@ -30,20 +37,30 @@ final class ManhuntState extends SavedData {
     private Optional<Boolean> locatorBarBeforeHunt;
     private UUID worldId;
     private Optional<Completion> completedRun;
+    private boolean linkedTransferPending;
+    private Optional<String> linkedDeathGeneration;
     private boolean identityNeedsSave;
+    // Reading a new/legacy state marks it dirty, but its generated UUID is still provisional.
+    private boolean identityEstablished;
+    private Set<UUID> excludedDragonDefeats;
     private int ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
 
     ManhuntState() {
-        this(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        this(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), List.of());
     }
 
     private ManhuntState(Optional<Hunt> hunt, Optional<Boolean> locatorBarBeforeHunt,
-                         Optional<UUID> worldId, Optional<Completion> completedRun) {
+                         Optional<UUID> worldId, Optional<Completion> completedRun, boolean linkedTransferPending,
+                         Optional<String> linkedDeathGeneration, List<UUID> excludedDragonDefeats) {
         this.hunt = hunt;
         this.locatorBarBeforeHunt = hunt.isPresent() ? locatorBarBeforeHunt : Optional.empty();
         this.worldId = worldId.orElseGet(UUID::randomUUID);
         this.completedRun = hunt.isEmpty() ? completedRun : Optional.empty();
+        this.linkedTransferPending = linkedTransferPending;
+        this.linkedDeathGeneration = linkedDeathGeneration;
         identityNeedsSave = worldId.isEmpty();
+        identityEstablished = worldId.isPresent();
+        this.excludedDragonDefeats = new HashSet<>(excludedDragonDefeats);
     }
 
     static ManhuntState get(MinecraftServer server) {
@@ -61,15 +78,43 @@ final class ManhuntState extends SavedData {
 
     UUID worldId() { return worldId; }
 
+    boolean hasEstablishedWorldIdentity() { return identityEstablished; }
+
+    void confirmWorldIdentity() { identityEstablished = true; }
+
+    void excludeDragonDefeat(UUID dragonId) {
+        if (excludedDragonDefeats.add(dragonId)) setDirty();
+    }
+
+    boolean isDragonDefeatExcluded(UUID dragonId) { return excludedDragonDefeats.contains(dragonId); }
+
     Optional<Completion> completedRun() { return completedRun; }
+
+    boolean linkedTransferPending() { return linkedTransferPending; }
+
+    Optional<String> linkedDeathGeneration() { return linkedDeathGeneration; }
+
+    void recordLinkedDeathGeneration(String generation) {
+        linkedDeathGeneration = Optional.of(generation);
+        setDirty();
+    }
+
+    void awaitLinkedTransfer() {
+        linkedTransferPending = true;
+        setDirty();
+    }
 
     void restoreNetworkCheckpoint(ManhuntState saved) {
         worldId = saved.worldId;
         hunt = saved.hunt;
         completedRun = saved.completedRun;
         locatorBarBeforeHunt = saved.locatorBarBeforeHunt;
+        linkedTransferPending = saved.linkedTransferPending;
+        linkedDeathGeneration = saved.linkedDeathGeneration;
         ticksUntilUpdate = saved.ticksUntilUpdate;
         identityNeedsSave = false;
+        identityEstablished = saved.hasEstablishedWorldIdentity();
+        excludedDragonDefeats = new HashSet<>(saved.excludedDragonDefeats);
         setDirty();
     }
 
@@ -82,6 +127,7 @@ final class ManhuntState extends SavedData {
     }
 
     void start(ServerPlayer runner, UUID runId) {
+        excludedDragonDefeats.clear();
         hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), runId));
         completedRun = Optional.empty();
         locatorBarBeforeHunt = Optional.empty();
@@ -91,6 +137,8 @@ final class ManhuntState extends SavedData {
     }
 
     void stop(MinecraftServer server) {
+        linkedDeathGeneration = Optional.empty();
+        excludedDragonDefeats.clear();
         locatorBarBeforeHunt.ifPresent(previous -> setLocatorBar(server, previous));
         hunt = Optional.empty();
         completedRun = Optional.empty();

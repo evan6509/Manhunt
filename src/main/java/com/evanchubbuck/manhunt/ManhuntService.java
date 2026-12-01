@@ -25,6 +25,12 @@ final class ManhuntService {
         ManhuntState state = ManhuntState.get(server);
         if (state.hunt().isPresent() || !ManhuntNetwork.canStart(server, runId)) return false;
         state.start(runner, runId == null ? UUID.randomUUID() : runId);
+        // Defeats already in progress belong to an earlier run, including their later death callbacks.
+        for (var level : server.getAllLevels()) {
+            for (var dragon : level.getDragons()) {
+                if (isDragonDefeated(dragon)) state.excludeDragonDefeat(dragon.getUUID());
+            }
+        }
         if (!ManhuntNetwork.changed(server)) {
             state.stop(server);
             return false;
@@ -47,14 +53,27 @@ final class ManhuntService {
         ManhuntState state = ManhuntState.get(server);
         if (state.hunt().isEmpty()) return false;
         String runnerName = state.hunt().orElseThrow().runnerName();
-        if (ManhuntNetwork.enabled(server)) state.complete(server, outcome);
+        boolean linkedTransfer = LinkedHardcoreCompat.installed()
+                && (outcome.equals("runner_died") || outcome.equals("linked_transfer"));
+        // Either listener may run first. Commit the companion's resend identity
+        // before mutating/saving Manhunt state, rather than at the later send hook.
+        String deathGeneration = linkedTransfer && outcome.equals("runner_died")
+                ? LinkedHardcoreCompat.prepareDeathReport(state.hunt().orElseThrow().runnerId()) : null;
+        if (ManhuntNetwork.enabled(server) || linkedTransfer) state.complete(server, outcome);
         else state.stop(server);
+        if (linkedTransfer) {
+            state.awaitLinkedTransfer();
+            if (deathGeneration != null) state.recordLinkedDeathGeneration(deathGeneration);
+            server.overworld().getDataStorage().saveAndJoin();
+            LinkedHardcoreCompat.holdPlayers(server);
+        }
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             refreshCompasses(state, player);
         }
         String message = switch (outcome) {
             case "runner_died" -> "The hunters win! " + runnerName + " died.";
             case "runner_won" -> runnerName + " wins! The runner defeated the Ender Dragon.";
+            case "linked_transfer" -> "Manhunt ended. Linked Hardcore is moving everyone to a fresh world.";
             default -> "Manhunt stopped.";
         };
         server.getPlayerList().broadcastSystemMessage(Component.literal(message), false);
@@ -71,14 +90,20 @@ final class ManhuntService {
     }
 
     static boolean runnerDefeatedDragon(MinecraftServer server, EnderDragon dragon) {
-        if (dragon.getHealth() > 0 && dragon.getPhaseManager().getCurrentPhase().getPhase() != EnderDragonPhase.DYING) return false;
-        if (dragon.getKillCredit() instanceof ServerPlayer player && ManhuntState.get(server).isRunner(player)) {
+        var state = ManhuntState.get(server);
+        if (!isDragonDefeated(dragon) || state.isDragonDefeatExcluded(dragon.getUUID())) return false;
+        if (dragon.getKillCredit() instanceof ServerPlayer player && state.isRunner(player)) {
             return finish(server, "runner_won");
         }
         return false;
     }
 
+    private static boolean isDragonDefeated(EnderDragon dragon) {
+        return dragon.getHealth() <= 0 || dragon.getPhaseManager().getCurrentPhase().getPhase() == EnderDragonPhase.DYING;
+    }
+
     static void tick(MinecraftServer server) {
+        LinkedHardcoreCompat.tick(server);
         ManhuntNetwork.tick(server);
         ManhuntState state = ManhuntState.get(server);
         var active = state.hunt();
@@ -95,8 +120,7 @@ final class ManhuntService {
         // Also recognize the dragon's special DYING phase, which retains 1 HP during its final flight.
         for (var level : server.getAllLevels()) {
             for (var dragon : level.getDragons()) {
-                if ((dragon.getPhaseManager().getCurrentPhase().getPhase() == EnderDragonPhase.DYING || dragon.getHealth() <= 0)
-                        && runnerDefeatedDragon(server, dragon)) return;
+                if (runnerDefeatedDragon(server, dragon)) return;
             }
         }
         ServerPlayer runner = server.getPlayerList().getPlayer(active.get().runnerId());
@@ -110,11 +134,17 @@ final class ManhuntService {
     }
 
     static void onServerStarted(MinecraftServer server) {
+        LinkedHardcoreCompat.validateRecovery(server);
         ManhuntState.get(server).disableLocatorBar(server);
         ManhuntNetwork.onServerStarted(server);
+        LinkedHardcoreCompat.holdPlayers(server);
     }
 
     static void onPlayerReady(ServerPlayer player) {
+        if (LinkedHardcoreCompat.waiting(player.level().getServer())) {
+            LinkedHardcoreCompat.holdPlayer(player);
+            return;
+        }
         ManhuntNetwork.onPlayerReady(player.level().getServer());
         ManhuntState state = ManhuntState.get(player.level().getServer());
         refreshCompasses(state, player);
@@ -144,7 +174,7 @@ final class ManhuntService {
         if (player.getInventory().getFreeSlot() >= 0) player.getInventory().add(compass);
         if (!compass.isEmpty()) {
             // Preserve all existing items if the hunter's inventory is full.
-            var dropped = player.drop(compass, false, false);
+            var dropped = MinecraftCompat.dropCompass(player, compass);
             if (dropped != null) {
                 dropped.setTarget(player.getUUID());
                 dropped.setNoPickUpDelay();

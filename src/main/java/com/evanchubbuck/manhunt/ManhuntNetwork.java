@@ -61,6 +61,10 @@ final class ManhuntNetwork {
     }
 
     static void configure(MinecraftServer server, Config config) {
+        if (config.enabled() && LinkedHardcoreCompat.installed()) {
+            throw new IllegalStateException("Linked Hardcore owns world transfers and resets. Set enabled=false in "
+                    + "config/manhunt/network.json and remove the Manhunt Velocity plugin from this proxy.");
+        }
         Bridge bridge = new Bridge(config, UUID.randomUUID(), server.getServerDirectory().resolve(
                 config.enabled() ? config.controlDirectory() : "network"));
         BRIDGES.put(server, bridge);
@@ -79,6 +83,7 @@ final class ManhuntNetwork {
     static boolean enabled(MinecraftServer server) { return config(server).enabled(); }
 
     static boolean canStart(MinecraftServer server, UUID requestedRunId) {
+        if (LinkedHardcoreCompat.waiting(server)) return false;
         if (!enabled(server)) return true;
         var state = ManhuntState.get(server);
         if (state.completedRun().isPresent()) return false;
@@ -158,16 +163,17 @@ final class ManhuntNetwork {
                 }
                 var saved = ManhuntState.CODEC.parse(JsonOps.INSTANCE, checkpoint.state()).getOrThrow();
                 var current = ManhuntState.get(server);
-                if (current.worldId().equals(saved.worldId())) {
-                    if (current.completedRun().isPresent() && !current.completedRun().equals(saved.completedRun())) {
-                        throw new IOException("Checkpoint would roll a completed hunt backward");
-                    }
-                    if (current.hunt().isPresent()) {
-                        UUID runId = current.hunt().orElseThrow().runId();
-                        boolean sameActive = saved.hunt().map(hunt -> hunt.runId().equals(runId)).orElse(false);
-                        boolean sameFinished = saved.completedRun().map(run -> run.runId().equals(runId)).orElse(false);
-                        if (!sameActive && !sameFinished) throw new IOException("Checkpoint would forget an active hunt");
-                    }
+                if (current.hasEstablishedWorldIdentity() && !current.worldId().equals(saved.worldId())) {
+                    throw new IOException("Checkpoint belongs to a different world");
+                }
+                if (current.completedRun().isPresent() && !current.completedRun().equals(saved.completedRun())) {
+                    throw new IOException("Checkpoint would roll a completed hunt backward");
+                }
+                if (current.hunt().isPresent()) {
+                    UUID runId = current.hunt().orElseThrow().runId();
+                    boolean sameActive = saved.hunt().map(hunt -> hunt.runId().equals(runId)).orElse(false);
+                    boolean sameFinished = saved.completedRun().map(run -> run.runId().equals(runId)).orElse(false);
+                    if (!sameActive && !sameFinished) throw new IOException("Checkpoint would forget an active hunt");
                 }
                 current.restoreNetworkCheckpoint(saved);
             } catch (IOException | RuntimeException error) {
@@ -205,6 +211,7 @@ final class ManhuntNetwork {
                 // authoritative on reboot, and must succeed before advertising readiness or completion.
                 NetworkFiles.writeAtomic(checkpointFile(server), new DurableState(NetworkFiles.SCHEMA,
                         ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()));
+                state.confirmWorldIdentity();
             } catch (IOException | RuntimeException error) {
                 LOGGER.error("Unable to persist Manhunt network state; transition will wait", error);
                 return false;

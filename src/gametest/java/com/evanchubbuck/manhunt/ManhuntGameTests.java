@@ -2,6 +2,8 @@ package com.evanchubbuck.manhunt;
 
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.serialization.JsonOps;
+import com.mojang.authlib.GameProfile;
+import io.netty.channel.embedded.EmbeddedChannel;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import com.evanchubbuck.manhunt.network.NetworkFiles;
@@ -15,6 +17,12 @@ import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -367,19 +375,29 @@ public final class ManhuntGameTests {
         helper.succeed();
     }
 
-    private static final class Fixture implements AutoCloseable {
+    static final class Fixture implements AutoCloseable {
         final GameTestHelper helper;
         final MinecraftServer server;
         final ManhuntState state;
+        final ManhuntState originalState;
         final boolean originalLocatorBar;
         final ManhuntNetwork.Config originalNetwork;
         final byte[] originalNetworkCheckpoint;
         final List<ServerPlayer> players = new ArrayList<>();
+        final List<EmbeddedChannel> channels = new ArrayList<>();
+        final boolean realPlayers;
 
         Fixture(GameTestHelper helper) {
+            this(helper, false);
+        }
+
+        Fixture(GameTestHelper helper, boolean realPlayers) {
+            this.realPlayers = realPlayers;
             this.helper = helper;
             server = helper.getLevel().getServer();
             state = ManhuntState.get(server);
+            originalState = ManhuntState.CODEC.parse(JsonOps.INSTANCE,
+                    ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()).getOrThrow();
             originalNetwork = ManhuntNetwork.config(server);
             try {
                 Path checkpoint = ManhuntNetwork.checkpointFile(server);
@@ -393,9 +411,47 @@ public final class ManhuntGameTests {
         }
 
         ServerPlayer player() {
+            if (realPlayers) {
+                var profile = new GameProfile(UUID.randomUUID(), "hunter" + players.size());
+                var player = new ServerPlayer(server, helper.getLevel(), profile, ClientInformation.createDefault());
+                var connection = new Connection(PacketFlow.SERVERBOUND);
+                channels.add(new EmbeddedChannel(connection));
+                server.getPlayerList().placeNewPlayer(connection, player, CommonListenerCookie.createInitial(profile, false));
+                players.add(player);
+                player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+                player.connection.handleAcceptPlayerLoad(new ServerboundPlayerLoadedPacket());
+                ManhuntService.onPlayerReady(player);
+                return player;
+            }
             var player = helper.makeMockServerPlayerInLevel();
             players.add(player);
             return player;
+        }
+
+        ServerPlayer respawn(ServerPlayer player) {
+            var replacement = server.getPlayerList().respawn(player, false,
+                    net.minecraft.world.entity.Entity.RemovalReason.KILLED);
+            players.add(replacement);
+            return replacement;
+        }
+
+        int deathFrames() throws ReflectiveOperationException {
+            return deathReportFrames().size();
+        }
+
+        List<byte[]> deathReportFrames() throws ReflectiveOperationException {
+            List<byte[]> frames = new ArrayList<>();
+            for (var channel : channels) {
+                Object packet;
+                while ((packet = channel.readOutbound()) != null) {
+                    if (packet instanceof ClientboundCustomPayloadPacket custom
+                            && custom.payload().type().id().toString().equals("linkedhardcore:main")) {
+                        byte[] frame = (byte[]) custom.payload().getClass().getMethod("data").invoke(custom.payload());
+                        if (frame.length > 0 && (frame[0] == 1 || frame[0] == 9)) frames.add(frame);
+                    }
+                }
+            }
+            return frames;
         }
 
         int command(ServerPlayer player, String command, boolean operator) throws CommandSyntaxException {
@@ -415,8 +471,14 @@ public final class ManhuntGameTests {
 
         @Override
         public void close() {
+            if (LinkedHardcoreCompat.installed()) {
+                try { ManhuntLinkedHardcoreGameTests.clearOutbox(server); }
+                catch (Exception error) { throw new IllegalStateException("Could not clean disposable outbox fixture", error); }
+            }
             ManhuntService.stop(server);
             state.stop(server);
+            state.restoreNetworkCheckpoint(originalState);
+            LinkedHardcoreCompat.onServerStopped(server);
             ManhuntNetwork.configure(server, originalNetwork);
             try {
                 if (originalNetworkCheckpoint == null) Files.deleteIfExists(ManhuntNetwork.checkpointFile(server));
@@ -429,6 +491,7 @@ public final class ManhuntGameTests {
                 if (server.getPlayerList().getPlayer(player.getUUID()) != null) server.getPlayerList().remove(player);
                 player.discard();
             }
+            for (var channel : channels) channel.finishAndReleaseAll();
         }
     }
 
@@ -463,6 +526,71 @@ public final class ManhuntGameTests {
             helper.assertTrue(ManhuntService.runnerDefeatedDragon(f.server, dragon), "Dying dragon with runner credit ends the hunt");
             helper.assertTrue(f.state.hunt().isEmpty(), "Victory clears the active hunt");
             dragon.discard();
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void dyingDragonCannotWinAnotherHunt(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            var dragon = new EnderDragon(EntityTypes.ENDER_DRAGON, helper.getLevel());
+            var pos = helper.absolutePos(new BlockPos(1, 2, 1));
+            dragon.snapTo(pos.getX(), pos.getY(), pos.getZ());
+            helper.assertTrue(helper.getLevel().addFreshEntity(dragon), "Dragon spawns in a loaded test chunk");
+            helper.assertTrue(helper.getLevel().getDragons().contains(dragon), "Tick polling can see the dragon");
+            try {
+                ManhuntService.start(f.server, runner);
+                dragon.setLastHurtByPlayer(runner, 100);
+                dragon.getPhaseManager().setPhase(EnderDragonPhase.DYING);
+                dragon.setHealth(1);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isEmpty(), "The original defeat wins the original hunt");
+                helper.assertTrue(ManhuntService.start(f.server, runner), "The runner can start another local hunt");
+                UUID nextRun = f.state.hunt().orElseThrow().runId();
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isPresent(), "The old dying dragon cannot win the new hunt");
+                helper.assertValueEqual(f.state.hunt().orElseThrow().runId(), nextRun, "The new hunt remains active");
+            } finally {
+                dragon.discard();
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void dragonAlreadyDyingBeforeStartCannotWinHunt(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            var dragon = new EnderDragon(EntityTypes.ENDER_DRAGON, helper.getLevel());
+            var pos = helper.absolutePos(new BlockPos(1, 2, 1));
+            dragon.snapTo(pos.getX(), pos.getY(), pos.getZ());
+            helper.assertTrue(helper.getLevel().addFreshEntity(dragon), "Dragon spawns in a loaded test chunk");
+            helper.assertTrue(helper.getLevel().getDragons().contains(dragon), "Start can see the existing defeat");
+            try {
+                dragon.setLastHurtByPlayer(runner, 100);
+                dragon.getPhaseManager().setPhase(EnderDragonPhase.DYING);
+                dragon.setHealth(1);
+                ManhuntService.start(f.server, runner);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isPresent(), "An out-of-hunt defeat cannot win a later hunt");
+                var saved = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow();
+                f.state.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, saved).getOrThrow());
+                ManhuntService.afterDeath(dragon, dragon.damageSources().generic());
+                helper.assertTrue(f.state.hunt().isPresent(), "The old defeat stays excluded after saved hunt reload");
+                var newDragon = new EnderDragon(EntityTypes.ENDER_DRAGON, helper.getLevel());
+                try {
+                    newDragon.setLastHurtByPlayer(runner, 100);
+                    newDragon.getPhaseManager().setPhase(EnderDragonPhase.DYING);
+                    newDragon.setHealth(1);
+                    ManhuntService.afterDeath(newDragon, newDragon.damageSources().generic());
+                    helper.assertTrue(f.state.hunt().isEmpty(), "A new dragon defeat still wins the reloaded hunt");
+                } finally {
+                    newDragon.discard();
+                }
+            } finally {
+                dragon.discard();
+            }
         }
         helper.succeed();
     }
@@ -650,6 +778,82 @@ public final class ManhuntGameTests {
             expectCheckpointFailure(f);
             helper.assertTrue(f.state.completedRun().isPresent() && f.state.hunt().isEmpty(),
                     "An older RUNNING checkpoint cannot resurrect a completed hunt");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void foreignReadyCheckpointCannotReplaceCompletedNativeWorld(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            var directory = enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            ManhuntService.stop(f.server);
+            UUID nativeWorld = f.state.worldId();
+            var completion = f.state.completedRun();
+            var status = NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow();
+            NetworkFiles.writeAtomic(ManhuntNetwork.checkpointFile(f.server), java.util.Map.of(
+                    "schemaVersion", NetworkFiles.SCHEMA,
+                    "state", ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, new ManhuntState()).getOrThrow()));
+            expectCheckpointFailure(f);
+            helper.assertValueEqual(f.state.worldId(), nativeWorld, "Native world identity must survive rejection");
+            helper.assertValueEqual(f.state.completedRun(), completion, "Native completion must survive rejection");
+            helper.assertValueEqual(NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow(), status,
+                    "A foreign checkpoint cannot publish READY for a completed world");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void foreignReadyCheckpointCannotReplaceReadyNativeIdentity(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var directory = enableNetwork(f);
+            UUID worldId = f.state.worldId();
+            var savedNative = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow();
+            f.state.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, savedNative).getOrThrow());
+            var status = NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow();
+            NetworkFiles.writeAtomic(ManhuntNetwork.checkpointFile(f.server), java.util.Map.of(
+                    "schemaVersion", NetworkFiles.SCHEMA,
+                    "state", ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, new ManhuntState()).getOrThrow()));
+            expectCheckpointFailure(f);
+            helper.assertValueEqual(f.state.worldId(), worldId, "Even a READY native identity rejects a foreign checkpoint");
+            helper.assertValueEqual(NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow(), status,
+                    "Rejected checkpoint cannot publish a different identity");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void checkpointRecoversLegacyHuntWithoutNativeIdentity(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            UUID worldId = f.state.worldId();
+            var hunt = f.state.hunt();
+            var legacy = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow().getAsJsonObject();
+            legacy.remove("world_id");
+            f.state.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, legacy).getOrThrow());
+            ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
+            helper.assertValueEqual(f.state.worldId(), worldId, "Checkpoint supplies an identity missing from legacy native data");
+            helper.assertValueEqual(f.state.hunt(), hunt, "Matching active lifecycle survives recovery");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void checkpointRecoversWhenNativeIdentityIsMissing(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            ManhuntService.stop(f.server);
+            UUID worldId = f.state.worldId();
+            var completion = f.state.completedRun();
+            f.state.restoreNetworkCheckpoint(new ManhuntState()); // Simulate missing native SavedData.
+            ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
+            helper.assertValueEqual(f.state.worldId(), worldId, "Checkpoint restores the lost native identity");
+            helper.assertValueEqual(f.state.completedRun(), completion, "Checkpoint recovers the completed lifecycle");
         }
         helper.succeed();
     }
