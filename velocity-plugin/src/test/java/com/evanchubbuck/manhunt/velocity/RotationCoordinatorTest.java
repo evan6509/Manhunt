@@ -161,6 +161,66 @@ class RotationCoordinatorTest {
         assertFalse(Files.exists(fixture.file("b", "start.request.json")), "One player cannot auto-start");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void successfulArrivalDuringHeartbeatGapSurvivesDisconnectAndRestart(boolean missingStatus) throws Exception {
+        Fixture fixture = new Fixture();
+        Player runner = fixture.addPlayer("a"), hunter = fixture.addPlayer("a");
+        Player otherHunter = fixture.addPlayer("a");
+        fixture.completed("a", runner.getUniqueId(), 3);
+        fixture.ready("b", 0);
+        RotationCoordinator coordinator = fixture.controller();
+        coordinator.tick();
+
+        if (missingStatus) Files.delete(fixture.file("b", "status.json"));
+        else fixture.write("b", Phase.READY, null, 0, NOW - 10_000);
+        fixture.complete(runner, true, true);
+        fixture.players.remove(runner);
+        fixture.members.get("b").remove(runner);
+        fixture.complete(hunter, true, true);
+        fixture.complete(otherHunter, true, true);
+        fixture.completed("a", runner.getUniqueId(), 0);
+
+        RotationCoordinator restored = fixture.controller();
+        restored.tick();
+        assertFalse(Files.exists(fixture.file("a", "reset.request.json")));
+        assertFalse(Files.exists(fixture.file("b", "start.request.json")));
+
+        fixture.ready("b", 2);
+        restored.tick();
+        restored.tick();
+        assertTrue(Files.exists(fixture.file("a", "reset.request.json")),
+                "The runner's successful arrival remains valid once the reserved world is verified");
+        assertTrue(Files.exists(fixture.file("b", "start.request.json")));
+    }
+
+    @Test
+    void differentDestinationGenerationInvalidatesUnverifiedArrival() throws Exception {
+        Fixture fixture = new Fixture();
+        Player runner = fixture.addPlayer("a");
+        fixture.completed("a", runner.getUniqueId(), 1);
+        fixture.ready("b", 0);
+        RotationCoordinator coordinator = fixture.controller();
+        coordinator.tick();
+
+        Files.delete(fixture.file("b", "status.json"));
+        fixture.complete(runner, true, true);
+        fixture.players.remove(runner);
+        fixture.members.get("b").remove(runner);
+        fixture.completed("a", runner.getUniqueId(), 0);
+        assertTrue(new ControllerStore(fixture.statePath).load().transition.unverifiedArrivals
+                .contains(runner.getUniqueId()));
+
+        UUID reservedWorld = fixture.worlds.put("b", UUID.randomUUID());
+        fixture.ready("b", 0);
+        coordinator.tick();
+        fixture.worlds.put("b", reservedWorld);
+        fixture.ready("b", 0);
+        coordinator.tick();
+        assertFalse(Files.exists(fixture.file("a", "reset.request.json")),
+                "Evidence from the heartbeat gap cannot be reused after observing another world");
+    }
+
     @Test
     void staleDestinationAndChangedGenerationCannotBeUsed() throws Exception {
         Fixture fixture = new Fixture();
@@ -352,6 +412,7 @@ class RotationCoordinatorTest {
             }
             var result = mock(ConnectionRequestBuilder.Result.class);
             when(result.isSuccessful()).thenReturn(successful);
+            when(result.getAttemptedConnection()).thenReturn(servers.get("b"));
             pending.get(player.getUniqueId()).complete(result);
         }
 

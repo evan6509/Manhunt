@@ -178,6 +178,7 @@ final class RotationCoordinator {
         }
         Status destination = current(transition.destinationBackend, transition.destinationWorldId);
         if (destination == null) {
+            if (!transition.unverifiedArrivals.isEmpty()) reconcileArrivals(transition, null);
             notice("Waiting for the next Manhunt server to become available.");
             return;
         }
@@ -243,8 +244,9 @@ final class RotationCoordinator {
                     || transition.destinationBackend.equals(backend)) continue;
             try {
                 outcomes.add(player.createConnectionRequest(registered.get()).connect().handle((result, error) -> {
-                    boolean successful = error == null && result != null && result.isSuccessful();
-                    if (successful) confirmArrivals(transition);
+                    boolean successful = error == null && result != null && result.isSuccessful()
+                            && registered.get().equals(result.getAttemptedConnection());
+                    if (successful) recordArrival(transition, player.getUniqueId());
                     if (!successful) logger.warn("Could not move {} to {}; retaining the source world", player.getUsername(),
                             transition.destinationBackend, error);
                     return successful;
@@ -260,24 +262,46 @@ final class RotationCoordinator {
         });
     }
 
-    private boolean destinationUnchanged(ControllerStore.Transition transition) {
-        return NetworkFiles.readStatus(config.backendServers().get(transition.destinationBackend).statusPath())
-                .filter(status -> status.worldId().equals(transition.destinationWorldId) && status.phase() == Phase.READY
-                        && NetworkFiles.isFresh(status, clock.getAsLong(), config.staleSeconds())).isPresent();
+    private synchronized void recordArrival(ControllerStore.Transition transition, UUID player) {
+        if (halted || state.transition != transition || transition.moved) return;
+        try {
+            reconcileArrivals(transition, player);
+        } catch (IOException | RuntimeException exception) {
+            halt(exception);
+        }
     }
 
-    private synchronized void confirmArrivals(ControllerStore.Transition transition) {
-        if (halted || state.transition != transition || transition.moved || !destinationUnchanged(transition)) return;
-        try {
-            boolean changed = false;
+    private boolean reconcileArrivals(ControllerStore.Transition transition, UUID successfulPlayer) throws IOException {
+        var backend = config.backendServers().get(transition.destinationBackend);
+        Status status = NetworkFiles.readStatus(backend.statusPath()).orElse(null);
+        if (status != null && (!backend.serverId().equals(status.serverId())
+                || !transition.destinationWorldId.equals(status.worldId()) || status.phase() != Phase.READY)) {
+            if (!transition.unverifiedArrivals.isEmpty()) {
+                transition.unverifiedArrivals.clear();
+                store.save(state);
+            }
+            return false;
+        }
+
+        // A successful proxy connection can outlive the session while the world's heartbeat is unavailable.
+        boolean changed = successfulPlayer != null && transition.requiredParticipants.contains(successfulPlayer)
+                && !transition.confirmedArrivals.contains(successfulPlayer)
+                && transition.unverifiedArrivals.add(successfulPlayer);
+        boolean verified = status != null && NetworkFiles.isFresh(status, clock.getAsLong(), config.staleSeconds());
+        if (verified) {
+            if (!transition.unverifiedArrivals.isEmpty()) {
+                transition.confirmedArrivals.addAll(transition.unverifiedArrivals);
+                transition.unverifiedArrivals.clear();
+                changed = true;
+            }
+            // Also reconcile reconnects after a proxy restart.
             for (Player player : proxy.getServer(transition.destinationBackend).orElseThrow().getPlayersConnected()) {
                 UUID id = player.getUniqueId();
                 if (transition.requiredParticipants.contains(id)) changed |= transition.confirmedArrivals.add(id);
             }
-            if (changed) store.save(state);
-        } catch (IOException | RuntimeException exception) {
-            halt(exception);
         }
+        if (changed) store.save(state);
+        return verified;
     }
 
     private synchronized void finishConnections(ControllerStore.Transition transition, boolean success) {
@@ -286,10 +310,8 @@ final class RotationCoordinator {
         // New joins are routed to the reserved destination, so this emptiness test remains meaningful.
         boolean sourcesEmpty = config.backendServers().keySet().stream()
                 .filter(name -> !name.equals(transition.destinationBackend)).allMatch(this::serverEmpty);
-        confirmArrivals(transition); // Also reconcile reconnects after a proxy restart.
-        if (halted) return;
-        boolean destinationUnchanged = destinationUnchanged(transition);
         try {
+            boolean destinationUnchanged = reconcileArrivals(transition, null);
             boolean allArrived = transition.confirmedArrivals.containsAll(transition.requiredParticipants);
             if (!success || !allArrived || !sourcesEmpty || !destinationUnchanged) {
                 logger.warn("Rotation incomplete (connectionsSucceeded={}, allArrived={}, sourcesEmpty={}, destinationUnchanged={}); retrying without resetting",

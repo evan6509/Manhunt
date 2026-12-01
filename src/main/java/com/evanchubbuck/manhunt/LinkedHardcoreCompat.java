@@ -99,7 +99,7 @@ public final class LinkedHardcoreCompat {
         holdPlayers(server);
         var respawned = RESPAWNED_HUNTERS.remove(server);
         var state = ManhuntState.get(server);
-        if (respawned == null || state.linkedTransferPending() || state.hunt().isEmpty()) return;
+        if (respawned == null || state.linkedTransferPending()) return;
         for (var id : respawned) {
             var player = server.getPlayerList().getPlayer(id);
             if (player != null && player.isAlive() && !state.isRunner(player) && player.isSpectator()) {

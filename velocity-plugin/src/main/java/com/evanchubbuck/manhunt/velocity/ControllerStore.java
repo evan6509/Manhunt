@@ -59,16 +59,20 @@ final class ControllerStore {
         Set<UUID> authorizedRunners = new LinkedHashSet<>();
         Set<UUID> requiredParticipants = new LinkedHashSet<>();
         Set<UUID> confirmedArrivals = new LinkedHashSet<>();
+        Set<UUID> unverifiedArrivals = new LinkedHashSet<>();
         boolean moved;
 
         void validate() {
             if (sourceBackend == null || sourceBackend.isBlank() || sourceWorldId == null || sourceRunId == null
                     || previousRunner == null || nextRunId == null
                     || authorizedRunners == null || requiredParticipants == null || confirmedArrivals == null
-                    || requiredParticipants.contains(null) || confirmedArrivals.contains(null)
+                    || unverifiedArrivals == null || requiredParticipants.contains(null)
+                    || confirmedArrivals.contains(null) || unverifiedArrivals.contains(null)
                     || !requiredParticipants.containsAll(confirmedArrivals)
+                    || !requiredParticipants.containsAll(unverifiedArrivals)
                     || (moved && !confirmedArrivals.containsAll(requiredParticipants))
                     || (destinationBackend == null) != (destinationWorldId == null)
+                    || (!unverifiedArrivals.isEmpty() && (moved || destinationBackend == null))
                     || (moved && destinationBackend == null) || (selectedRunner != null && !moved)
                     || (!authorizedRunners.isEmpty() && !moved)
                     || previousRunner.equals(selectedRunner)

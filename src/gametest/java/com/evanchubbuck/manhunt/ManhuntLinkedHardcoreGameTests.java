@@ -198,6 +198,24 @@ public final class ManhuntLinkedHardcoreGameTests {
     }
 
     @GameTest
+    public void queuedHunterRespawnSurvivesLocalHuntEnding(GameTestHelper helper) {
+        for (String outcome : java.util.List.of("stopped", "runner_won")) {
+            try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+                var runner = f.player();
+                var hunter = f.player();
+                ManhuntService.start(f.server, runner);
+                ServerPlayerEvents.AFTER_RESPAWN.invoker().afterRespawn(hunter, hunter, false);
+                hunter.setGameMode(GameType.SPECTATOR); // Vanilla hardcore applies this after the Fabric callback.
+                helper.assertTrue(ManhuntService.finish(f.server, outcome), "Hunt ends before the tick");
+                ManhuntService.tick(f.server);
+                helper.assertValueEqual(hunter.gameMode(), GameType.SURVIVAL,
+                        "Queued hunter returns to survival after " + outcome);
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
     public void realDeathsAndRespawnProduceOnlyOneRunnerFrame(GameTestHelper helper) throws Exception {
         try (var f = new ManhuntGameTests.Fixture(helper, true)) {
             var runner = f.player();
