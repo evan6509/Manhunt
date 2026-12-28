@@ -55,10 +55,11 @@ JARs against their exact target, version, API and Loader requirements.
 Staging requires an empty `build/release`; a clean Gradle build removes previous
 staging output. The workflow verifies the same artifact set again after download.
 Publication first creates an unpublished draft, verifies every downloaded asset
-against the build, and only then publishes. A matching unfinished draft can be
-retried. An already published release is left unchanged, including its assets;
-rerunning its commit reuses its version. Resuming an older draft preserves a
-newer release's Latest marker.
+against the build, and only then publishes. The workflow reads the release back
+by tag and checks that GitHub reports a published stable release with every
+expected file uploaded. Retries can resume a matching draft. An already
+published release keeps its version and assets. Resuming an older draft
+preserves a newer release's Latest marker.
 
 Local builds and automated tests do not demonstrate a live proxy migration,
 connected-player gameplay, or a GitHub publication. Check those surfaces

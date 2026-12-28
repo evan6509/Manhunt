@@ -71,10 +71,18 @@ used the matching Mojang server, Fabric API, Fabric GameTest module and a
 separate test JAR. Both installed mods passed the same 34 standalone and
 24 companion tests as the Gradle runs.
 
-The 40 release-helper tests, 23 Docker controller tests and 22 Velocity tests
+The release-version check selected `1.0.2` against the tags and releases
+through `v1.0.1`. A clean local build at that test version passed all 34
+standalone tests on each target, both under Gradle and with the staged
+production JAR loaded through Fabric's server launcher. The workflow selects
+the actual release version again when a commit reaches `main`.
+
+The 41 release-helper tests, 23 Docker controller tests and 22 Velocity tests
 passed. Local staging verified the four Fabric JARs, the Velocity JAR and the
 26.2 Docker source ZIP. Removing any Fabric target or substituting the 26.4.1
-JAR under the 26.4 filename caused verification to fail.
+JAR under the 26.4 filename caused verification to fail. Rebuilding the
+extracted source ZIP reproduced the 26.2 Fabric and Velocity JARs byte for byte.
 
-Docker was unavailable for Compose or image tests. Connected players, deployed
-proxy rotation, GitHub Actions and publication remain unverified.
+Docker Compose configuration passed with the standalone Compose CLI. Image
+builds, connected players, deployed proxy rotation and publication of these
+ports remain unverified.

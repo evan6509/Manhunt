@@ -89,6 +89,15 @@ def verify_downloads(assets, downloaded):
             raise ValueError(f"Downloaded release asset differs from the build: {asset.name}")
 
 
+def verify_published(release, tag, required):
+    if (release["tag_name"] != tag or release["draft"] or release["prerelease"]
+            or not release.get("published_at")):
+        raise ValueError(f"GitHub did not confirm a published stable release for {tag}")
+    uploaded = {asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"}
+    if missing := required - uploaded:
+        raise ValueError(f"Published release is missing expected assets {sorted(missing)}; leaving it unchanged")
+
+
 def main():
     directory = Path(sys.argv[1] if len(sys.argv) > 1 else "release")
     version = os.environ["MANHUNT_VERSION"]
@@ -105,11 +114,9 @@ def main():
         raise ValueError(f"Multiple releases exist for {tag}")
     existing = matches[0] if matches else None
     validate_target(existing, tag_commit(tag), commit)
+    required = {asset.name for asset in build_assets} | {"CHANGELOG.md", "SHA256SUMS"}
     if existing is not None and not existing["draft"]:
-        required = {asset.name for asset in build_assets} | {"CHANGELOG.md", "SHA256SUMS"}
-        uploaded = {asset["name"] for asset in existing["assets"] if asset["state"] == "uploaded"}
-        if not required <= uploaded:
-            raise ValueError("Published release is missing expected assets; leaving it unchanged")
+        verify_published(existing, tag, required)
         print(f"Already published: {existing['html_url']}")
         return
 
@@ -145,11 +152,13 @@ def main():
                           for release in stable_releases(releases))
     latest = "--latest=false" if newer_published else "--latest"
     gh("release", "edit", tag, "--repo", repository, "--draft=false", latest)
-    url = json.loads(gh("release", "view", tag, "--repo", repository, "--json", "url"))["url"]
+    published = json.loads(gh("api", f"repos/{repository}/releases/tags/{tag}"))
+    verify_published(published, tag, required)
+    url = published["html_url"]
     print(f"Published: {url}")
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            summary.write(f"Published [{tag}]({url}) with the Fabric mod, Velocity plugin, "
+            summary.write(f"Published [{tag}]({url}) with all {len(metadata)} Fabric JARs, Velocity plugin, "
                           "Docker source bundle, changelog, and checksums.\n")
 
 

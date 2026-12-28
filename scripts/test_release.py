@@ -27,6 +27,7 @@ OTHER_COMMIT = "b" * 40
 
 def release(tag, target=OTHER_COMMIT, draft=False, prerelease=False):
     return dict(tag_name=tag, target_commitish=target, draft=draft, prerelease=prerelease,
+                published_at=None if draft else "2026-10-13T18:51:57Z",
                 html_url="https://example.invalid/release", assets=[])
 
 
@@ -306,7 +307,7 @@ class ReleaseAssetsTests(unittest.TestCase):
 
 class PublicationTests(unittest.TestCase):
     def run_publication(self, folder, existing=None, corrupt=False, api_failure=False, releases=(),
-                        version="1.0.0", unexpected_download=False):
+                        version="1.0.0", unexpected_download=False, published_override=None):
         directory = Path(folder)
         metadata = {mc: mod_metadata(mc, version) for mc in targets()}
         mods = [directory / f"manhunt-{version}+mc{mc}.jar" for mc in metadata]
@@ -325,6 +326,12 @@ class PublicationTests(unittest.TestCase):
                 if api_failure:
                     raise subprocess.CalledProcessError(1, ["gh", *args])
                 return json.dumps([([existing] if existing else []) + list(releases)])
+            if args == ("api", f"repos/example/manhunt/releases/tags/v{version}"):
+                published = release(f"v{version}", COMMIT)
+                published["assets"] = [dict(name=asset.name, state="uploaded") for asset in
+                                       [*build_assets, directory / "CHANGELOG.md", directory / "SHA256SUMS"]]
+                published.update(published_override or {})
+                return json.dumps(published)
             if args[0] == "api" and "generate-notes" in args[3]:
                 return json.dumps(dict(body="## What's Changed\n- Test change in #1"))
             if args[:2] == ("release", "download"):
@@ -336,8 +343,6 @@ class PublicationTests(unittest.TestCase):
                     (downloaded / asset.name).write_bytes(b"corrupted download")
                 if unexpected_download:
                     (downloaded / "unexpected.jar").write_bytes(b"unexpected download")
-            if args[:2] == ("release", "view"):
-                return json.dumps(dict(url="https://example.invalid/release"))
             return ""
 
         env = dict(MANHUNT_VERSION=version, RELEASE_TAG=f"v{version}",
@@ -362,6 +367,7 @@ class PublicationTests(unittest.TestCase):
             download = next(i for i, call in enumerate(calls) if call[:2] == ("release", "download"))
             publish = next(i for i, call in enumerate(calls) if "--draft=false" in call)
             self.assertLess(download, publish)
+            self.assertGreater(calls.index(("api", "repos/example/manhunt/releases/tags/v1.0.0")), publish)
             self.assertIn("--latest", calls[publish])
             self.assertIn("Test change in #1", (Path(folder) / "CHANGELOG.md").read_text())
             self.assertIn("Manhunt 1.0.0 (Minecraft 26.2, 26.3, 26.4, 26.4.1)", creation)
@@ -382,6 +388,14 @@ class PublicationTests(unittest.TestCase):
                 self.assertIn(f"manhunt-1.0.0+mc{minecraft}.jar", checksums)
             self.assertIn("manhunt-velocity", checksums)
             self.assertIn("manhunt-docker", checksums)
+
+    def test_publication_requires_a_stable_release_and_all_uploaded_assets(self):
+        for override in (dict(draft=True), dict(prerelease=True), dict(published_at=None),
+                         dict(tag_name="v9.9.9"), dict(assets=[])):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, "published stable release|missing expected assets"):
+                    self.run_publication(folder, published_override=override)
+                self.assertEqual(sum("--draft=false" in call for call in self.calls), 1)
 
     def test_corrupt_download_is_not_published(self):
         for asset in range(1, 7):
