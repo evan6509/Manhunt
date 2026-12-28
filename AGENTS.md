@@ -1,6 +1,6 @@
 # Repository workflow
 
-- Minecraft targets: Fabric 26.2 (default/Docker) and 26.3, Java 25.
+- Minecraft targets: Fabric 26.2 (default/Docker), 26.3, 26.4 and 26.4.1, Java 25.
 - Optional network deployment: Velocity 4.0, two Fabric backends and Docker.
   Keep standalone mode available with the network bridge disabled by default.
 - Do routine work, edits, and commits on `codex/development`.
@@ -48,6 +48,6 @@
   version must match the JAR filename and `fabric.mod.json`.
 - Serialize version selection through publication. Retrying the same commit
   must reuse its release rather than replace a published release's assets.
-- Include the Fabric JAR, Velocity plugin, Docker source ZIP, `CHANGELOG.md`,
+- Include all four Fabric JARs, Velocity plugin, Docker source ZIP, `CHANGELOG.md`,
   and `SHA256SUMS`. Changelogs must
   include direct commits as well as GitHub-generated PR notes.

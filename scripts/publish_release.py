@@ -55,20 +55,20 @@ def commit_notes(previous, commit, repository):
 
 
 def write_changelog(path, version, assets, metadata, notes, repository, commit, commits):
-    jar, second, plugin, deployment = assets
-    depends = metadata["depends"]
-    requirements = ", ".join(f"{name} `{depends[key]}`" for key, name in (
-        ("minecraft", "Minecraft"), ("fabricloader", "Fabric Loader"),
-        ("fabric-api", "Fabric API"), ("java", "Java")))
+    plugin, deployment = assets[-2:]
+    requirements = []
+    for minecraft, info in metadata.items():
+        depends = info["depends"]
+        requirements.append(
+            f"- Minecraft {minecraft} uses `manhunt-{info['version']}.jar` with Fabric API `{depends['fabric-api']}` "
+            f"for {minecraft}, Fabric Loader `{depends['fabricloader']}`, and Java `{depends['java']}`.")
+    installs = "\n".join(requirements)
     path.write_text(
         f"# Manhunt {version}\n\n{notes.strip()}\n\n"
         f"## Commits\n\n{commits}\n\n"
-        f"## Install\n\nDownload `{jar.name}` and put it in the server's `mods` folder.\n\n"
-        f"Requirements for 26.2: {requirements}.\n\n"
-        f"For Minecraft 26.3 use `{second.name}` with Fabric API `>=0.165.0` "
-        f"for 26.3, Fabric Loader `>=0.19.3`, and Java `>=25`. "
-        f"Install only the Fabric JAR matching the server version.\n\n"
-        f"For automatic fresh worlds, use `{deployment.name}`. Extract it, copy `.env.example` "
+        f"## Install\n\nPut only the Fabric JAR matching your server in its `mods` folder.\n\n"
+        f"{installs}\n\n"
+        f"For automatic fresh worlds on Minecraft 26.2, use `{deployment.name}`. Extract it, copy `.env.example` "
         f"to `.env`, accept the Minecraft EULA and set a private forwarding secret there, "
         f"then run `docker compose up -d --build`. "
         f"The archive selects build version `{version}` and includes `docs/DOCKER.md`.\n\n"
@@ -127,7 +127,7 @@ def main():
         f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
         for asset in [*build_assets, changelog]), encoding="utf-8")
     assets = [*build_assets, changelog, checksums]
-    title = f"Manhunt {version} (Minecraft 26.2 and 26.3)"
+    title = f"Manhunt {version} (Minecraft {', '.join(metadata)})"
     if existing is None:
         gh("release", "create", tag, *(str(asset) for asset in assets), "--repo", repository,
            "--title", title, "--notes-file", str(changelog), "--target", commit, "--draft")

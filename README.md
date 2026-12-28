@@ -1,28 +1,31 @@
-# Manhunt for Fabric 26.2 and 26.3
+# Manhunt for Fabric 26.2, 26.3, 26.4 and 26.4.1
 
 One player is the runner. Everyone else is a hunter with a compass pointing to
 the runner's last recorded location. The optional Docker/Velocity setup moves
 everyone to a fresh world between hunts and automatically chooses a different
-runner for the next round. Download the mod JAR from
-[GitHub Releases](https://github.com/evan6509/Manhunt/releases) and install it with
-Fabric API **0.154.2+26.2 or newer for 26.2** in the server's `mods` folder,
-using Fabric Loader **0.19.3 or newer** and **Java 25**.
-Development builds also provide a separate **26.3** JAR requiring Fabric API
-**0.165.0+26.3 or newer for 26.3**. Install only the JAR matching your server;
-26.2 remains the default build and Docker target.
+runner for the next round.
 
-The latest public release, [v1.0.0](https://github.com/evan6509/Manhunt/releases/tag/v1.0.0),
+Use **Java 25**. Put the Fabric API and one Manhunt JAR matching your Minecraft
+server in its `mods` folder. Check [GitHub Releases](https://github.com/evan6509/Manhunt/releases)
+for published files or [build the target locally](#build-and-verify).
+
+| Minecraft | Manhunt filename suffix | Minimum Fabric API for that Minecraft version | Minimum Fabric Loader |
+| --- | --- | --- | --- |
+| 26.2 (default and Docker) | `+mc26.2.jar` | `0.154.2+26.2` | `0.19.3` |
+| 26.3 | `+mc26.3.jar` | `0.165.0+26.3` | `0.19.3` |
+| 26.4 | `+mc26.4.jar` | `0.169.4+26.4` | `0.20.1` |
+| 26.4.1 | `+mc26.4.1.jar` | `0.170.1+26.4.1` | `0.20.1` |
+
+The original release, [v1.0.0](https://github.com/evan6509/Manhunt/releases/tag/v1.0.0),
 was published **2026-10-13** and verified on **2026-10-24**. Its Fabric 26.2
 assets are the [mod JAR](https://github.com/evan6509/Manhunt/releases/download/v1.0.0/manhunt-1.0.0%2Bmc26.2.jar),
 [Velocity plugin](https://github.com/evan6509/Manhunt/releases/download/v1.0.0/manhunt-velocity-1.0.0%2Bmc26.2.jar),
 [Docker package](https://github.com/evan6509/Manhunt/releases/download/v1.0.0/manhunt-docker-1.0.0%2Bmc26.2.zip),
 [changelog](https://github.com/evan6509/Manhunt/releases/download/v1.0.0/CHANGELOG.md),
 and [SHA256SUMS](https://github.com/evan6509/Manhunt/releases/download/v1.0.0/SHA256SUMS).
-This README also describes `codex/development`, including Linked Hardcore
-integration and later transfer/recovery safeguards not established as part of
-v1.0.0. Build that branch to use those changes. The development branch builds
-separate artifacts for **26.2 and 26.3**;
-this does not add 26.3 assets to the existing v1.0.0 release.
+The compatibility table describes this source tree. The original v1.0.0 assets
+cover 26.2 only. Build this revision for the Linked Hardcore integration and
+the latest transfer and recovery safeguards.
 
 This mod runs on the server. Hunters can connect with unmodified Minecraft
 clients matching the server version. For singleplayer/LAN, install it and Fabric
@@ -118,14 +121,12 @@ secret; backend ports stay private.
 
 ## Using your Linked Hardcore setup
 
-The development branch automatically detects the Fabric mod from
-[Linked Hardcore](https://github.com/evan6509/linked-hardcore). Install this
-Manhunt JAR built from this branch on **every Linked Hardcore backend**,
-alongside Linked Hardcore and
-Fabric API **0.156.0+26.2 or newer for 26.2**, or **0.165.0+26.3 or newer for
-26.3**. Use a Linked Hardcore artifact built for the same Minecraft target. The 26.2
-and 26.3 companion integration GameTests and exact artifact hashes are recorded
-in [compatibility validation](docs/COMPATIBILITY.md).
+Manhunt automatically detects [Linked Hardcore](https://github.com/evan6509/linked-hardcore).
+Install both mods for the same Minecraft version on **every Linked Hardcore
+backend**. Use the Fabric API version in the table above or a newer compatible
+build. For 26.2 with Linked Hardcore, use at least **0.156.0+26.2**.
+See [compatibility validation](docs/COMPATIBILITY.md) for integration test results
+and the exact companion JAR hashes.
 Keep your existing Linked Hardcore
 proxy configuration and reset executor, but update both mods on every backend
 and the Linked Hardcore proxy together to the compatible durable-outbox protocol
@@ -172,34 +173,34 @@ Use a JDK 25 installation, then run:
 export JAVA_HOME=/path/to/jdk-25
 ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.2 clean build runGametest
 python3 scripts/verify_mod_jar.py
-./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.3 -Pminecraft_version=26.3 build runGametest
-python3 scripts/verify_mod_jar.py build/26.3/libs 26.3
+for mc in 26.3 26.4 26.4.1; do
+  ./gradlew --no-daemon --max-workers=1 --project-cache-dir ".gradle/$mc" "-Pminecraft_version=$mc" build runGametest || exit 1
+  python3 scripts/verify_mod_jar.py "build/$mc/libs" "$mc" || exit 1
+done
 ```
 
-Run the targets sequentially in this order: the default `clean` removes all of
-`build/`, including 26.3 output. Unsupported targets fail at configuration time.
-The installable mods are `build/libs/manhunt-1.0.0+mc26.2.jar` and
-`build/26.3/libs/manhunt-1.0.0+mc26.3.jar`; the Velocity plugin
-is `velocity-plugin/build/libs/manhunt-velocity-1.0.0+mc26.2.jar`. The `-sources.jar`
-is source code, not a second mod to install. Fabric GameTests are in a separate
-source set
-and are excluded from the installable JAR. The GameTest report is written to
-`build/gametest-results.xml` for 26.2 and `build/26.3/gametest-results.xml`
-for 26.3.
+Run the default clean first because it removes every target under `build/`.
+To build just one additional target, set `mc=26.4` or `mc=26.4.1` and run
+the two commands inside the loop. Unsupported targets fail during configuration.
 
-Run the separate compatibility suite against a built Linked Hardcore Fabric JAR:
+For 26.2, the output directory is `build/`. Other versions use `build/<minecraft>/`.
+Look there for `libs/manhunt-<version>+mc<minecraft>.jar` and `gametest-results.xml`.
+Only the regular JAR goes in `mods`. The `-sources.jar` contains source code.
+GameTests compile separately and are excluded from the mod. The proxy plugin
+is `velocity-plugin/build/libs/manhunt-velocity-<version>+mc26.2.jar`.
+
+To run the optional compatibility suite with a real Linked Hardcore JAR,
+set `mc` to the companion's Minecraft target. For example, for 26.4 use
 
 ```sh
-./gradlew --no-daemon --max-workers=1 runGametest -PlinkedHardcoreJar=/absolute/path/to/fabric-mod-0.1.0.jar
+mc=26.4
+./gradlew --no-daemon --max-workers=1 --project-cache-dir ".gradle/$mc" "-Pminecraft_version=$mc" \
+  -PlinkedHardcoreJar=/absolute/path/to/fabric-mod-mc26.4-0.1.0.jar runGametest
 ```
 
-For 26.3, add `-Pminecraft_version=26.3 --project-cache-dir .gradle/26.3` and
-supply an actual 26.3 companion JAR. The 26.3 suite uses Fabric API 0.165.0+26.3
-and writes `build/26.3/gametest-linked-hardcore-results.xml`.
-This loads the actual companion (with Fabric API 0.156.0+26.2 for 26.2) and tests its
-transformed death-report and transfer code. Its report is
-`build/gametest-linked-hardcore-results.xml`. The external JAR is used only by
-the test runtime and is never bundled in the installable Manhunt JAR.
+The suite exercises the companion's transformed death-report and transfer
+code. It writes `gametest-linked-hardcore-results.xml` in the target output
+directory. The companion stays on the test runtime classpath and is never bundled.
 
 The default build includes the Velocity plugin's unit tests. To check the
 Docker rotation controller separately, run:
@@ -246,11 +247,9 @@ raise `mod_version` in `gradle.properties` to begin a larger version, such as
 `2.0.0`. Retries reuse the release for the same commit. Pending `main` runs are
 queued so version selection and publication do not overlap.
 
-The release workflow packages `manhunt-<version>+mc26.2.jar`, `manhunt-<version>+mc26.3.jar`,
-`manhunt-velocity-<version>+mc26.2.jar`,
+The release workflow packages one `manhunt-<version>+mc<minecraft>.jar` for
+each Minecraft target in the table, `manhunt-velocity-<version>+mc26.2.jar`,
 `manhunt-docker-<version>+mc26.2.zip`, `CHANGELOG.md`, and `SHA256SUMS`.
-For v1.0.0, `<version>` is `1.0.0`; these naming patterns come from the
-packaging configuration, not a live asset verification.
 The release description includes GitHub-generated PR notes, linked commits
 since the previous release, and installation requirements. Assets are staged
 in a draft and downloaded for verification before publication.
@@ -262,10 +261,6 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 scripts/verify_mod_jar.py
 ```
 
-To check another embedded version without editing the project version:
-
-```sh
-MANHUNT_VERSION=1.0.1 ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.2 clean build runGametest
-MANHUNT_VERSION=1.0.1 ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.3 -Pminecraft_version=26.3 build runGametest
-MANHUNT_VERSION=1.0.1 python3 scripts/verify_mod_jar.py
-```
+To check another embedded version, set `export MANHUNT_VERSION=1.0.1` before
+running the full [build and verification sequence](#build-and-verify).
+See [release checks](docs/RELEASES.md) for the local packaging commands.

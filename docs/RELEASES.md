@@ -9,10 +9,12 @@ Each release contains:
 
 - `manhunt-<version>+mc26.2.jar`: the Fabric 26.2 server mod.
 - `manhunt-<version>+mc26.3.jar`: the Fabric 26.3 server mod (API >=0.165.0).
+- `manhunt-<version>+mc26.4.jar` for Fabric 26.4 with API >=0.169.4 and Loader >=0.20.1.
+- `manhunt-<version>+mc26.4.1.jar` for Fabric 26.4.1 with API >=0.170.1 and Loader >=0.20.1.
 - `manhunt-velocity-<version>+mc26.2.jar`: the Velocity proxy plugin, requiring Java 25.
 - `manhunt-docker-<version>+mc26.2.zip`: source, Gradle wrapper, and Docker deployment setup.
 - `CHANGELOG.md`: GitHub pull request notes, direct commits, and installation instructions.
-- `SHA256SUMS`: hashes of the three JARs, deployment ZIP, and changelog.
+- `SHA256SUMS`: hashes of the five JARs, deployment ZIP, and changelog.
 
 For a single server, install the Fabric JAR alongside Fabric API in `mods`.
 For fresh worlds after each run, extract the Docker ZIP, copy `.env.example` to
@@ -33,19 +35,22 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -m unittest discover -s docker -p 'test_*.py' -v
 EULA=false FORWARDING_SECRET=local-config-validation-only docker compose config --quiet
 export JAVA_HOME=/path/to/jdk-25
-MANHUNT_VERSION=1.0.1 ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.2 clean build runGametest
-MANHUNT_VERSION=1.0.1 ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.3 -Pminecraft_version=26.3 build runGametest
-MANHUNT_VERSION=1.0.1 python3 scripts/verify_mod_jar.py build/26.3/libs 26.3
-MANHUNT_VERSION=1.0.1 python3 scripts/verify_mod_jar.py
-MANHUNT_VERSION=1.0.1 python3 scripts/verify_velocity_jar.py
-MANHUNT_VERSION=1.0.1 python3 scripts/package_release.py
-MANHUNT_VERSION=1.0.1 python3 scripts/verify_release_assets.py
+export MANHUNT_VERSION=1.0.1
+./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.2 clean build runGametest
+python3 scripts/verify_mod_jar.py
+for mc in 26.3 26.4 26.4.1; do
+  ./gradlew --no-daemon --max-workers=1 --project-cache-dir ".gradle/$mc" "-Pminecraft_version=$mc" build runGametest || exit 1
+  python3 scripts/verify_mod_jar.py "build/$mc/libs" "$mc" || exit 1
+done
+python3 scripts/verify_velocity_jar.py
+python3 scripts/package_release.py
+python3 scripts/verify_release_assets.py
 ```
 
-Build both targets sequentially; run the 26.2 clean first because it removes all
-build output. Velocity keeps its established `+mc26.2` filename and protocol;
-the Docker ZIP and image remain pinned to 26.2. Staging requires both Fabric JARs
-and rejects a missing target rather than replacing 26.2 with 26.3.
+Build the targets sequentially, starting with the 26.2 clean because it removes
+all build output. Velocity keeps its established `+mc26.2` filename and protocol.
+The Docker ZIP and image remain pinned to 26.2. Staging verifies all four Fabric
+JARs against their exact target, version, API and Loader requirements.
 
 Staging requires an empty `build/release`; a clean Gradle build removes previous
 staging output. The workflow verifies the same artifact set again after download.

@@ -1,9 +1,7 @@
 """Target selection and installable metadata regression tests."""
-import json
 from pathlib import Path
 import tempfile
 import unittest
-from zipfile import ZipFile
 
 import test_release
 from verify_mod_jar import verify
@@ -32,26 +30,13 @@ class TargetTests(unittest.TestCase):
                 target(invalid)
 
     def test_target_metadata_and_wrong_dependency_rejected(self):
-        for minecraft, (api, loader) in EXPECTED.items():
+        for minecraft in EXPECTED:
             wrong_mc = '26.4.1' if minecraft == '26.4' else '26.4'
             for key, wrong in [(None, None), ('fabric-api', '>=0.1.0'),
                                ('fabricloader', '>=0.1.0'), ('minecraft', wrong_mc)]:
                 with self.subTest(minecraft=minecraft, key=key), tempfile.TemporaryDirectory() as folder:
-                    original = test_release.JarTests().fixture(folder)
-                    with ZipFile(original) as archive:
-                        entries = {name: archive.read(name) for name in archive.namelist()}
-                    original.unlink()
-                    metadata = json.loads(entries['fabric.mod.json'])
-                    metadata['version'] = f'1.0.1+mc{minecraft}'
-                    metadata['depends'].update({'minecraft': minecraft, 'fabric-api': '>=' + api,
-                                                'fabricloader': '>=' + loader})
-                    if key:
-                        metadata['depends'][key] = wrong
-                    entries['fabric.mod.json'] = json.dumps(metadata)
-                    jar = Path(folder) / f'manhunt-1.0.1+mc{minecraft}.jar'
-                    with ZipFile(jar, 'w') as archive:
-                        for name, data in entries.items():
-                            archive.writestr(name, data)
+                    jar = test_release.JarTests().fixture(folder, minecraft=minecraft,
+                                                          dependencies={key: wrong} if key else {})
                     if key:
                         with self.assertRaises(ValueError):
                             verify(folder, '1.0.1', minecraft=minecraft)
@@ -67,16 +52,16 @@ class TargetTests(unittest.TestCase):
         self.assertFalse(allowed_source('src/26.4/java/private.java'))
 
     def test_docker_explicitly_builds_262(self):
+        from release_version import properties
+        self.assertEqual(properties()['minecraft_version'], '26.2')
         docker = Path('Dockerfile').read_text()
         self.assertIn('-Pminecraft_version=26.2', docker)
 
-    def test_release_requires_both_fabric_targets(self):
-        from test_release import ReleaseAssetsTests
+    def test_release_requires_every_fabric_target(self):
         from verify_release_assets import verify as verify_assets
-        with tempfile.TemporaryDirectory() as folder:
-            _, assets = ReleaseAssetsTests().fixture(folder)
-            second = assets / 'manhunt-1.0.1+mc26.3.jar'
-            if second.exists():
-                second.unlink()
-            with self.assertRaises(ValueError):
-                verify_assets(assets, '1.0.1')
+        for minecraft in EXPECTED:
+            with self.subTest(minecraft=minecraft), tempfile.TemporaryDirectory() as folder:
+                _, assets = test_release.ReleaseAssetsTests().fixture(folder)
+                (assets / f'manhunt-1.0.1+mc{minecraft}.jar').unlink()
+                with self.assertRaisesRegex(ValueError, 'exact release assets'):
+                    verify_assets(assets, '1.0.1')

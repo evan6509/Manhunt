@@ -78,10 +78,12 @@ jobs:
         run: ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.2 clean build runGametest
       - name: Verify Fabric mod
         run: python3 scripts/verify_mod_jar.py
-      - name: Build and test Fabric 26.3 separately
-        run: ./gradlew --no-daemon --max-workers=1 --project-cache-dir .gradle/26.3 -Pminecraft_version=26.3 build runGametest
-      - name: Verify Fabric 26.3 mod
-        run: python3 scripts/verify_mod_jar.py build/26.3/libs 26.3
+      - name: Build, test and verify the additional Fabric targets
+        run: |
+          for mc in 26.3 26.4 26.4.1; do
+            ./gradlew --no-daemon --max-workers=1 --project-cache-dir ".gradle/$mc" "-Pminecraft_version=$mc" build runGametest
+            python3 scripts/verify_mod_jar.py "build/$mc/libs" "$mc"
+          done
       - name: Verify Velocity plugin
         run: python3 scripts/verify_velocity_jar.py
       - name: Package Fabric, Velocity, and Docker artifacts
@@ -99,9 +101,9 @@ jobs:
         with:
           name: test-reports
           path: |
-            build/26.3/gametest-results.xml
-            build/26.3/gametest/logs/latest.log
-            build/26.3/reports/
+            build/26.*/gametest-results.xml
+            build/26.*/gametest/logs/latest.log
+            build/26.*/reports/
             build/gametest-results.xml
             build/gametest/logs/latest.log
             build/reports/
