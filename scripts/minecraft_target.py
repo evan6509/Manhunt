@@ -2,11 +2,17 @@
 from release_version import properties
 
 
+def targets():
+    return properties()['minecraft_targets'].split(',')
+
+
 def target(minecraft='26.2'):
     props = properties()
-    if minecraft not in ('26.2', '26.3'):
+    if minecraft not in targets():
         raise ValueError(f'Unsupported Minecraft target: {minecraft}')
-    api = props['fabric_version_26_3' if minecraft == '26.3' else 'fabric_version']
+    suffix = '' if minecraft == '26.2' else '_' + minecraft.replace('.', '_')
+    api = props['fabric_version' + suffix]
+    loader = props.get('loader_version' + suffix, props['loader_version'])
     return dict(minecraft=minecraft, fabric_version=api,
                 fabric_minimum='>=' + api.split('+')[0],
-                loader_minimum='>=' + props['loader_version'])
+                loader_minimum='>=' + loader)

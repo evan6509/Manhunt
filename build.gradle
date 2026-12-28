@@ -1,22 +1,25 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.17.14'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
 }
 
 def minecraftTarget = project.minecraft_version
-if (!(minecraftTarget in ['26.2', '26.3'])) {
+if (!(minecraftTarget in project.minecraft_targets.split(','))) {
     throw new GradleException("Unsupported Minecraft target: ${minecraftTarget}")
 }
-def fabricVersion = minecraftTarget == '26.3' ? project.fabric_version_26_3 : project.fabric_version
+def suffix = minecraftTarget == '26.2' ? '' : '_' + minecraftTarget.replace('.', '_')
+def fabricVersion = project.property("fabric_version${suffix}")
+def loaderVersion = project.findProperty("loader_version${suffix}") ?: project.loader_version
 def fabricMinimum = fabricVersion.split('\\+')[0]
-if (minecraftTarget == '26.3') {
-    layout.buildDirectory = file('build/26.3')
+if (minecraftTarget != '26.2') {
+    layout.buildDirectory = file("build/${minecraftTarget}")
 }
 
 def selectedVersion = providers.environmentVariable('MANHUNT_VERSION').getOrElse(project.mod_version)
 if (!(selectedVersion ==~ /(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)/)) {
     throw new GradleException('Mod version must be a number such as 1.0.1')
 }
-version = "${selectedVersion}+mc${project.minecraft_version}"
+ext.manhuntVersion = selectedVersion
+version = "${selectedVersion}+mc${minecraftTarget}"
 group = 'com.evanchubbuck.manhunt'
 base { archivesName = 'manhunt' }
 
@@ -24,7 +27,7 @@ repositories { mavenCentral() }
 
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc:fabric-loader:${loaderVersion}"
     implementation "net.fabricmc.fabric-api:fabric-api:${fabricVersion}"
 }
 
@@ -32,10 +35,10 @@ processResources {
     inputs.property 'version', project.version
     inputs.property 'minecraftTarget', minecraftTarget
     inputs.property 'fabricMinimum', fabricMinimum
-    inputs.property 'loaderVersion', project.loader_version
+    inputs.property 'loaderVersion', loaderVersion
     filesMatching('fabric.mod.json') {
         expand version: project.version, minecraft: minecraftTarget,
-                fabric_minimum: fabricMinimum, loader: project.loader_version
+                fabric_minimum: fabricMinimum, loader: loaderVersion
     }
 }
 
@@ -49,9 +52,12 @@ jar { from('LICENSE') }
 sourceSets {
     main {
         java.srcDir 'shared/src/main/java'
-        java.srcDir "src/${minecraftTarget}/java"
+        // Server-side drops use Prediction.SERVER_ONLY from 26.3 onward.
+        java.srcDir minecraftTarget == '26.2' ? 'src/26.2/java' : 'src/26.3/java'
     }
     gametest {
+        // 26.4 replaced the server dispatcher accessor with ParseBox.
+        java.srcDir minecraftTarget in ['26.2', '26.3'] ? 'src/26.2/gametest/java' : 'src/26.4/gametest/java'
         compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
         runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
     }

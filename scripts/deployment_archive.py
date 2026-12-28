@@ -30,6 +30,7 @@ REQUIRED_FILES = {
 }
 SOURCE_PREFIXES = (
     "src/main/java/", "src/26.2/java/", "src/26.3/java/", "src/gametest/java/", "src/test/java/",
+    "src/26.2/gametest/java/", "src/26.4/gametest/java/",
     "shared/src/main/java/", "shared/src/test/java/",
     "velocity-plugin/src/main/java/", "velocity-plugin/src/test/java/",
 )

@@ -457,7 +457,7 @@ public final class ManhuntGameTests {
         int command(ServerPlayer player, String command, boolean operator) throws CommandSyntaxException {
             var source = player.createCommandSourceStack().withPermission(
                     operator ? LevelBasedPermissionSet.GAMEMASTER : PermissionSet.NO_PERMISSIONS);
-            return server.getCommands().getDispatcher().execute(command, source);
+            return GameTestCommands.execute(command, source);
         }
 
         void expectFailure(ServerPlayer player, String command, boolean operator) throws Exception {

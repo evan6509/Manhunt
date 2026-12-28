@@ -7,9 +7,11 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.Permissions;
 
 final class ManhuntCommands {
+    private static final PermissionCheck GAMEMASTER = new PermissionCheck.Require(Permissions.COMMANDS_GAMEMASTER);
     private static final SimpleCommandExceptionType ALREADY_RUNNING = error(
             "A manhunt is already running. Use /manhunt stop before starting another.");
     private static final SimpleCommandExceptionType NOT_RUNNING = error("No manhunt is running.");
@@ -25,7 +27,7 @@ final class ManhuntCommands {
         dispatcher.register(Commands.literal("manhunt")
                 .executes(context -> status(context.getSource()))
                 .then(Commands.literal("start")
-                        .requires(source -> source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                        .requires(Commands.hasPermission(GAMEMASTER))
                         .then(Commands.argument("player", EntityArgument.player()).executes(context -> {
                             if (ManhuntState.get(context.getSource().getServer()).hunt().isPresent()) throw ALREADY_RUNNING.create();
                             if (!ManhuntNetwork.canStart(context.getSource().getServer(), null)) {
@@ -39,7 +41,7 @@ final class ManhuntCommands {
                             return 1;
                         })))
                 .then(Commands.literal("stop")
-                        .requires(source -> source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                        .requires(Commands.hasPermission(GAMEMASTER))
                         .executes(context -> {
                             if (!ManhuntService.stop(context.getSource().getServer())) throw NOT_RUNNING.create();
                             context.getSource().sendSuccess(() -> Component.literal("Manhunt stopped."), true);
