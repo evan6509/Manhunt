@@ -596,6 +596,85 @@ public final class ManhuntGameTests {
     }
 
     @GameTest
+    public void activeTicksIgnoreLoadedNonDragonEntities(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            ManhuntService.start(f.server, runner);
+            var pos = helper.absolutePos(new BlockPos(1, 2, 1));
+            var items = new ArrayList<ItemEntity>();
+            try {
+                for (int i = 0; i < 128; i++) {
+                    var item = new ItemEntity(helper.getLevel(), pos.getX(), pos.getY(), pos.getZ(), new ItemStack(Items.STONE));
+                    items.add(item);
+                    helper.assertTrue(helper.getLevel().addFreshEntity(item), "Non-dragon entity loads");
+                }
+                for (int i = 0; i < 20; i++) ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.isRunner(runner), "Unrelated entities leave the hunt running");
+            } finally {
+                items.forEach(ItemEntity::discard);
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void lateDragonUnloadAndReloadAreTracked(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            ManhuntService.start(f.server, runner);
+            var dragon = new EnderDragon(EntityTypes.ENDER_DRAGON, helper.getLevel());
+            var pos = helper.absolutePos(new BlockPos(1, 2, 1));
+            dragon.snapTo(pos.getX(), pos.getY(), pos.getZ());
+            helper.assertTrue(helper.getLevel().addFreshEntity(dragon), "Dragon loads after hunt start");
+            try {
+                dragon.setLastHurtByPlayer(runner, 100);
+                dragon.getPhaseManager().setPhase(EnderDragonPhase.DYING);
+                dragon.setHealth(1);
+                ManhuntService.dragonUnloaded(f.server, dragon);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isPresent(), "Unloaded dragon is no longer polled");
+                ManhuntService.dragonLoaded(f.server, dragon);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isEmpty(), "Reloaded dying dragon is polled");
+            } finally {
+                dragon.discard();
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void snapshotIsDurableBeforeTheNextHeartbeat(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            Path file = ManhuntNetwork.checkpointFile(f.server);
+            var old = Files.readAllBytes(file);
+            Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(10000));
+            var stamp = Files.getLastModifiedTime(file);
+            ManhuntNetwork.changed(f.server);
+            helper.assertValueEqual(Files.getLastModifiedTime(file), stamp, "Unchanged checkpoint avoids a forced write");
+            runner.snapTo(123, 80, 456);
+            for (int i = 1; i < ManhuntState.UPDATE_INTERVAL_TICKS; i++) f.state.tick(runner);
+            ManhuntService.tick(f.server);
+            var expected = f.state.hunt().orElseThrow();
+            helper.assertValueEqual(expected.lastKnown().pos(), new BlockPos(123, 80, 456), "New sample captured");
+            var newest = Files.readAllBytes(file);
+            // Simulate shutdown with a newer native save than the last successful checkpoint.
+            Files.write(file, old);
+            ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
+            helper.assertValueEqual(f.state.hunt().orElseThrow(), expected, "Older checkpoint cannot erase a native sample");
+            // Simulate the opposite failure, losing native data immediately after the sample.
+            Files.write(file, newest);
+            f.state.restoreNetworkCheckpoint(new ManhuntState());
+            ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
+            helper.assertValueEqual(f.state.hunt().orElseThrow(), expected, "Checkpoint contains the new sample immediately");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
     public void networkCompletionIsDurableAndUsedWorldCannotRestart(GameTestHelper helper) throws Exception {
         try (var f = new Fixture(helper)) {
             var runner = f.player();
@@ -609,6 +688,16 @@ public final class ManhuntGameTests {
             var completed = NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow();
             helper.assertValueEqual(completed.phase(), NetworkFiles.Phase.COMPLETED, "Stop reports a completed generation");
             helper.assertValueEqual(completed.runId(), active.runId(), "Completion refers to the exact run");
+            // Docker checks the world checkpoint independently of the heartbeat and journal.
+            var checkpoint = com.google.gson.JsonParser.parseString(Files.readString(ManhuntNetwork.checkpointFile(f.server)))
+                    .getAsJsonObject().getAsJsonObject("state");
+            helper.assertFalse(checkpoint.has("hunt"), "No active hunt in the completed checkpoint");
+            var run = checkpoint.getAsJsonObject("completed_run");
+            helper.assertValueEqual(checkpointUuid(checkpoint.get("world_id")), worldId, "Docker world identity");
+            helper.assertValueEqual(checkpointUuid(run.get("run_id")), completed.runId(), "Docker run identity");
+            helper.assertValueEqual(checkpointUuid(run.get("runner_id")), completed.runnerId(), "Docker runner identity");
+            helper.assertValueEqual(run.get("runner_name").getAsString(), completed.runnerName(), "Docker runner name");
+            helper.assertValueEqual(run.get("outcome").getAsString(), completed.outcome(), "Docker outcome");
             helper.assertFalse(ManhuntService.start(f.server, runner), "A finished world cannot be reused for another hunt");
             var encoded = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow();
             var loaded = ManhuntState.CODEC.parse(JsonOps.INSTANCE, encoded).getOrThrow();
@@ -622,6 +711,14 @@ public final class ManhuntGameTests {
             helper.assertValueEqual(resumed.phase(), NetworkFiles.Phase.COMPLETED, "Restart never marks a completed world fresh");
         }
         helper.succeed();
+    }
+
+    private static UUID checkpointUuid(com.google.gson.JsonElement value) {
+        var parts = value.getAsJsonArray();
+        if (parts.size() != 4) throw new AssertionError("Expected four signed checkpoint integers");
+        var bytes = java.nio.ByteBuffer.allocate(16);
+        for (var part : parts) bytes.putInt(part.getAsBigDecimal().intValueExact());
+        return new UUID(bytes.getLong(0), bytes.getLong(8));
     }
 
     @GameTest

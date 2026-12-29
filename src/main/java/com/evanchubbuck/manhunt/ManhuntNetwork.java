@@ -142,6 +142,7 @@ final class ManhuntNetwork {
         final UUID bootId;
         final Path directory;
         boolean resetting;
+        DurableState lastCheckpoint;
 
         Bridge(Config config, UUID bootId, Path directory) {
             this.config = config;
@@ -209,8 +210,13 @@ final class ManhuntNetwork {
             try {
                 // Minecraft's SavedData writer can swallow IO failures. This fsynced checkpoint is
                 // authoritative on reboot, and must succeed before advertising readiness or completion.
-                NetworkFiles.writeAtomic(checkpointFile(server), new DurableState(NetworkFiles.SCHEMA,
-                        ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()));
+                var checkpoint = new DurableState(NetworkFiles.SCHEMA,
+                        ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow());
+                Path path = checkpointFile(server);
+                if (!checkpoint.equals(lastCheckpoint) || !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    NetworkFiles.writeAtomic(path, checkpoint);
+                    lastCheckpoint = checkpoint;
+                }
                 state.confirmWorldIdentity();
             } catch (IOException | RuntimeException error) {
                 LOGGER.error("Unable to persist Manhunt network state; transition will wait", error);

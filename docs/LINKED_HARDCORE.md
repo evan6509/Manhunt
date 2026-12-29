@@ -7,6 +7,16 @@ in Linked Hardcore's `docs/PROTOCOL.md` (contract version 3; scoped v2 wire byte
 are unchanged). Update both mods on every backend and the Linked Hardcore proxy
 together. Do not run Manhunt's separate world controller alongside it.
 
+The integration job builds a matching companion for each supported Minecraft
+version from [Linked Hardcore revision ebcc2c1](https://github.com/evan6509/linked-hardcore/commit/ebcc2c180ee2ba038e4bb61f82958556d5b5bbe9).
+A matching Minecraft version alone does not guarantee compatibility. Manhunt
+rejects older companions that lack the durable death-outbox methods at startup.
+
+Manhunt saves a suppressed hunter death with the world. If the runner wins
+or an operator stops the hunt while a hunter is on the death screen, the
+hunter can still respawn into survival. A pending world transfer always
+keeps players in spectator mode on the source.
+
 ## Ordering and recovery
 
 1. Either death listener may run first. Before changing the hunt, Manhunt calls

@@ -89,6 +89,10 @@ class JarTests(unittest.TestCase):
         with ZipFile(jar, "w") as archive:
             archive.writestr("fabric.mod.json", json.dumps(metadata))
             for name in ["ManhuntMod", "MinecraftCompat", "ManhuntCommands", "ManhuntState", "ManhuntState$Hunt",
+                         "ManhuntNetwork", "ManhuntNetwork$Config", "ManhuntNetwork$Bridge",
+                         "ManhuntNetwork$DurableState", "ManhuntState$Completion",
+                         "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                         "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
                          "ManhuntService", "TrackingCompass", "LinkedHardcoreCompat", "ManhuntMixinPlugin",
                          "mixin/LinkedHardcoreDeathMixin", "mixin/LinkedHardcoreTransferMixin"]:
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
@@ -125,7 +129,11 @@ class JarTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(folder, "1.0.1")
     def test_missing_integration_and_bundled_companion_are_rejected(self):
-        for omitted in ["manhunt.mixins.json", "com/evanchubbuck/manhunt/mixin/LinkedHardcoreDeathMixin.class"]:
+        for omitted in ["manhunt.mixins.json", "com/evanchubbuck/manhunt/mixin/LinkedHardcoreDeathMixin.class",
+                        "com/evanchubbuck/manhunt/ManhuntNetwork.class",
+                        "com/evanchubbuck/manhunt/ManhuntNetwork$Bridge.class",
+                        *(f"com/evanchubbuck/manhunt/network/NetworkFiles${name}.class"
+                          for name in ("Phase", "Reservation", "ResetRequest", "StartRequest", "Status"))]:
             with self.subTest(omitted=omitted), tempfile.TemporaryDirectory() as folder:
                 jar = self.fixture(folder)
                 with ZipFile(jar) as archive:
@@ -144,15 +152,20 @@ class JarTests(unittest.TestCase):
 
 
 class VelocityJarTests(unittest.TestCase):
-    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing_shared=False):
+    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing=None):
         jar = Path(folder) / "manhunt-velocity-1.0.1+mc26.2.jar"
         metadata = dict(id="manhunt", version=embedded,
                         main=main or "com.evanchubbuck.manhunt.velocity.ManhuntVelocityPlugin")
         with ZipFile(jar, "w") as archive:
             archive.writestr("velocity-plugin.json", json.dumps(metadata))
             archive.writestr("LICENSE", "MIT License test fixture")
-            for name in ["velocity/ManhuntVelocityPlugin", "network/NetworkFiles"]:
-                if missing_shared and name == "network/NetworkFiles":
+            for name in ["velocity/ManhuntVelocityPlugin", "network/NetworkFiles",
+                         "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                         "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
+                         "velocity/RotationCoordinator", "velocity/RunnerSelection", "velocity/PluginConfig",
+                         "velocity/PluginConfig$Backend", "velocity/ControllerStore", "velocity/ControllerStore$State",
+                         "velocity/ControllerStore$Transition", "velocity/ControllerStore$RetiredWorld"]:
+                if name == missing:
                     continue
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
             if extra:
@@ -185,11 +198,15 @@ class VelocityJarTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     verify_plugin(folder, "1.0.1")
 
-    def test_missing_shared_contract_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.fixture(folder, missing_shared=True)
-            with self.assertRaisesRegex(ValueError, "Missing Velocity plugin files"):
-                verify_plugin(folder, "1.0.1")
+    def test_missing_runtime_classes_are_rejected(self):
+        for missing in ["network/NetworkFiles", "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                        "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
+                        "velocity/RotationCoordinator", "velocity/RunnerSelection",
+                        "velocity/ControllerStore", "velocity/ControllerStore$Transition", "velocity/PluginConfig"]:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as folder:
+                self.fixture(folder, missing=missing)
+                with self.assertRaisesRegex(ValueError, "Missing Velocity plugin files"):
+                    verify_plugin(folder, "1.0.1")
 
     def test_missing_or_multiple_velocity_plugins(self):
         with tempfile.TemporaryDirectory() as folder:

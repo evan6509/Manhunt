@@ -5,9 +5,10 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
 
+import java.lang.reflect.Modifier;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 
@@ -29,6 +30,7 @@ public final class LinkedHardcoreCompat {
 
     static void validateRecovery(MinecraftServer server) {
         if (!installed()) return;
+        validateCompanionApi(companionClass());
         String generation = companionCall("currentDeathGeneration", new Class<?>[0]);
         var state = ManhuntState.get(server);
         if (!state.linkedTransferPending() || state.completedRun().isEmpty()
@@ -42,15 +44,40 @@ public final class LinkedHardcoreCompat {
         }
     }
 
+    private static Class<?> companionClass() {
+        try {
+            return Class.forName("dev.linkedhardcore.fabric.LinkedHardcoreMod");
+        } catch (ClassNotFoundException error) {
+            throw incompatible(error);
+        }
+    }
+
+    // Validate the complete contract before play. Preparing a death here would create a real report.
+    static void validateCompanionApi(Class<?> companion) {
+        try {
+            var generation = companion.getMethod("currentDeathGeneration");
+            var prepare = companion.getMethod("preparePlayerDeath", UUID.class);
+            if (!Modifier.isStatic(generation.getModifiers()) || generation.getReturnType() != String.class
+                    || !Modifier.isStatic(prepare.getModifiers()) || prepare.getReturnType() != String.class) {
+                throw new NoSuchMethodException("Expected public static methods returning String");
+            }
+        } catch (NoSuchMethodException error) {
+            throw incompatible(error);
+        }
+    }
+
+    private static IllegalStateException incompatible(ReflectiveOperationException error) {
+        return new IllegalStateException("Linked Hardcore durable death outbox API is required. Upgrade the companion "
+                + "on every backend before playing and preserve all existing worlds and journals.", error);
+    }
+
     private static String companionCall(String method, Class<?>[] types, Object... arguments) {
         try {
-            return (String) Class.forName("dev.linkedhardcore.fabric.LinkedHardcoreMod")
-                    .getMethod(method, types).invoke(null, arguments);
+            return (String) companionClass().getMethod(method, types).invoke(null, arguments);
         } catch (java.lang.reflect.InvocationTargetException error) {
             throw new IllegalStateException("Linked Hardcore durable death intent failed", error.getCause());
         } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("Linked Hardcore durable death outbox API is required. Upgrade the companion "
-                    + "on every backend before playing; preserve all existing worlds and journals.", error);
+            throw incompatible(error);
         }
     }
 
@@ -58,8 +85,13 @@ public final class LinkedHardcoreCompat {
     public static boolean allowDeathReport(ServerPlayer player) {
         var server = player.level().getServer();
         var state = ManhuntState.get(server);
+        state.consumeHunterDeath(player.getUUID());
         if (state.hunt().isPresent()) {
-            if (!state.isRunner(player)) return false;
+            if (!state.isRunner(player)) {
+                // The hunt may end while this hunter is still on the death screen.
+                state.rememberHunterDeath(player.getUUID());
+                return false;
+            }
             ManhuntService.finish(server, "runner_died");
         }
         if (!state.linkedTransferPending()) {
@@ -102,7 +134,7 @@ public final class LinkedHardcoreCompat {
         if (respawned == null || state.linkedTransferPending()) return;
         for (var id : respawned) {
             var player = server.getPlayerList().getPlayer(id);
-            if (player != null && player.isAlive() && !state.isRunner(player) && player.isSpectator()) {
+            if (player != null && player.isAlive() && player.isSpectator()) {
                 player.setGameMode(GameType.SURVIVAL);
             }
         }
@@ -114,9 +146,11 @@ public final class LinkedHardcoreCompat {
     }
 
     static void afterRespawn(ServerPlayer player, boolean alive) {
-        var state = ManhuntState.get(player.level().getServer());
+        var server = player.level().getServer();
+        var state = ManhuntState.get(server);
+        boolean suppressed = !alive && state.consumeHunterDeath(player.getUUID());
         if (state.linkedTransferPending()) holdPlayer(player);
-        else if (installed() && !alive && state.hunt().isPresent() && !state.isRunner(player)) {
+        else if (installed() && !alive && (suppressed || (state.hunt().isPresent() && !state.isRunner(player)))) {
             if (player.isSpectator()) player.setGameMode(GameType.SURVIVAL);
             // The vanilla hardcore packet handler sets spectator AFTER the Fabric respawn event.
             // Recheck only these respawned hunters on the next tick, after that handler returns.

@@ -10,12 +10,30 @@ import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.boss.enderdragon.phases.EnderDragonPhase;
 import net.minecraft.world.damagesource.DamageSource;
 
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-
 import java.util.function.Consumer;
 
 final class ManhuntService {
+    private static final Map<MinecraftServer, Set<EnderDragon>> DRAGONS = new IdentityHashMap<>();
+
     private ManhuntService() {}
+
+    static void dragonLoaded(MinecraftServer server, EnderDragon dragon) {
+        DRAGONS.computeIfAbsent(server, ignored -> new HashSet<>()).add(dragon);
+    }
+
+    static void dragonUnloaded(MinecraftServer server, EnderDragon dragon) {
+        var dragons = DRAGONS.get(server);
+        if (dragons != null) dragons.remove(dragon);
+    }
+
+    static void onServerStopped(MinecraftServer server) {
+        DRAGONS.remove(server);
+    }
 
     static boolean start(MinecraftServer server, ServerPlayer runner) {
         return start(server, runner, null);
@@ -118,13 +136,14 @@ final class ManhuntService {
         }
         state.disableLocatorBar(server);
         // Also recognize the dragon's special DYING phase, which retains 1 HP during its final flight.
-        for (var level : server.getAllLevels()) {
-            for (var dragon : level.getDragons()) {
-                if (runnerDefeatedDragon(server, dragon)) return;
-            }
+        for (var dragon : DRAGONS.getOrDefault(server, Set.of())) {
+            if (!dragon.isRemoved() && runnerDefeatedDragon(server, dragon)) return;
         }
         ServerPlayer runner = server.getPlayerList().getPlayer(active.get().runnerId());
         boolean snapshotUpdated = state.tick(runner);
+        if (snapshotUpdated && active.get().snapshot() != state.hunt().orElseThrow().snapshot()) {
+            ManhuntNetwork.changed(server);
+        }
         // Also apply the stored snapshot to compasses picked up or taken out of storage.
         if (snapshotUpdated || state.ticksUntilUpdate() % 20 == 0) {
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {

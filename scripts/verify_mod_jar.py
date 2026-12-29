@@ -45,6 +45,11 @@ def verify(directory, version=None, companion_jars=(), minecraft="26.2"):
                     "com/evanchubbuck/manhunt/ManhuntState.class",
                     "com/evanchubbuck/manhunt/ManhuntState$Hunt.class",
                     "com/evanchubbuck/manhunt/ManhuntService.class",
+                    "com/evanchubbuck/manhunt/ManhuntState$Completion.class",
+                    "com/evanchubbuck/manhunt/ManhuntNetwork.class",
+                    "com/evanchubbuck/manhunt/ManhuntNetwork$Bridge.class",
+                    "com/evanchubbuck/manhunt/ManhuntNetwork$Config.class",
+                    "com/evanchubbuck/manhunt/ManhuntNetwork$DurableState.class",
                     "com/evanchubbuck/manhunt/TrackingCompass.class",
                     "com/evanchubbuck/manhunt/network/NetworkFiles.class",
                     "manhunt.mixins.json",
@@ -53,6 +58,8 @@ def verify(directory, version=None, companion_jars=(), minecraft="26.2"):
                     "com/evanchubbuck/manhunt/mixin/LinkedHardcoreDeathMixin.class",
                     "com/evanchubbuck/manhunt/mixin/LinkedHardcoreTransferMixin.class"}
         names = set(jar.namelist())
+        expected.update(f"com/evanchubbuck/manhunt/network/NetworkFiles${name}.class" for name in (
+            "Phase", "Reservation", "ResetRequest", "StartRequest", "Status"))
         if missing := expected - names:
             raise ValueError(f"Missing release files: {sorted(missing)}")
         mixins = json.loads(jar.read("manhunt.mixins.json"))

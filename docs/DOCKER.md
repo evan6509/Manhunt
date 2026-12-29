@@ -102,6 +102,12 @@ containers. Its layout is:
     (same backend layout)
 ```
 
+Managed backends set `pause-when-empty-seconds=0` on every boot so an
+empty standby continues to send heartbeats. The proxy tracks login attempts
+that were already approved for the old world. It waits for those connections
+to finish or disconnect before allowing reset or automatic start. A successful
+reconnect to the reserved world counts even if the player leaves between polls.
+
 The proxy reserves a fresh destination before transferring players. It requests
 the vacated backend's reset only for that completed world and run. The Fabric
 backend confirms `RESETTING` with zero players and matching world/run UUIDs.
@@ -110,6 +116,12 @@ that it exited, and renames **only `world/`** into its UUID-named archive. It
 never deletes the completed world. Minecraft stores dimensions, player data,
 advancements, and statistics inside that world folder, so the replacement world
 also starts with fresh inventories and progress. Server-level settings remain.
+
+Before shutdown and again before the archive rename, the controller compares
+the completed run in `world/manhunt-network.json` with the acknowledgement.
+A missing checkpoint, an active hunt, or mismatched world, run, runner or
+outcome blocks the reset. Preserve the world, network mailboxes and transaction
+journal together when investigating a blocked reset.
 
 The controller rejects stale live acknowledgements, malformed JSON, generation
 mismatches, nonempty backends, and symlinked storage paths. A durable reset

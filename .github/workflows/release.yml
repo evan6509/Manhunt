@@ -111,8 +111,56 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  linked_hardcore:
+    name: Linked Hardcore GameTests (MC ${{ matrix.minecraft }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        minecraft: ['26.2', '26.3', '26.4', '26.4.1']
+    env:
+      MC: ${{ matrix.minecraft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the tested companion with durable death reporting
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: evan6509/linked-hardcore
+          ref: ebcc2c180ee2ba038e4bb61f82958556d5b5bbe9
+          path: companion
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build the matching companion
+        working-directory: companion
+        run: ./gradlew --no-daemon --max-workers=1 "-Pminecraft_version=$MC" :fabric-mod:jar
+      - name: Run integration GameTests in a separate world
+        shell: bash
+        run: |
+          jar=companion/fabric-mod/build/libs/fabric-mod-0.1.0.jar
+          if [[ "$MC" != 26.2 ]]; then
+            jar="companion/fabric-mod/build/$MC/libs/fabric-mod-mc$MC-0.1.0.jar"
+          fi
+          test -s "$jar"
+          ./gradlew --no-daemon --max-workers=1 "-Pminecraft_version=$MC" "-PlinkedHardcoreJar=$PWD/$jar" runGametest
+      - name: Save integration reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linked-hardcore-reports-${{ matrix.minecraft }}
+          path: |
+            build/**/gametest-linked-hardcore-results.xml
+            build/**/gametest-linked-hardcore/logs/latest.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   release:
-    needs: [version, build]
+    needs: [version, build, linked_hardcore]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
