@@ -24,6 +24,9 @@ final class HuntService {
     private long boundary;
     private volatile UUID starting;
     private boolean dirty;
+    private String pendingFinish;
+    private static final String SAVE_FAILED =
+            "Unable to save hunt completion. Retrying. Check storage before restarting the server.";
 
     HuntService(Tasks tasks, HuntStore store, GameRule<Boolean> locator) throws IOException {
         this.tasks = tasks;
@@ -41,6 +44,7 @@ final class HuntService {
     }
 
     String status() {
+        if (pendingFinish != null) return SAVE_FAILED;
         if (hunt == null) return "No manhunt is running. Use /manhunt start <player>.";
         int seconds = (remaining + 19) / 20;
         return "Runner: " + hunt.name() + (server.getPlayer(hunt.runner()) == null
@@ -108,8 +112,8 @@ final class HuntService {
         } else if (hunt == null) {
             reply.accept("No manhunt is running.");
         } else {
-            finish(hunt, "Manhunt stopped.");
-            reply.accept("Manhunt stopped.");
+            String message = pendingFinish == null ? "Manhunt stopped." : pendingFinish;
+            reply.accept(finish(hunt, message) ? message : SAVE_FAILED);
         }
     }
 
@@ -132,17 +136,36 @@ final class HuntService {
         tasks.global(() -> finish(observed, observed.name() + " wins! The runner defeated the Ender Dragon."));
     }
 
-    private void finish(Hunt expected, String message) {
-        if (!expected.sameRun(hunt)) return;
+    private boolean finish(Hunt expected, String message) {
+        if (!expected.sameRun(hunt)) return false;
+        // Never acknowledge a win or stop, restore rules, or accept another start
+        // until completion is durable. Invalidate outstanding Folia samples too.
+        boundary++;
+        if (pendingFinish == null) pendingFinish = message;
+        if (!save(null)) {
+            try {
+                store.recordCompletion(hunt.run());
+            } catch (IOException failure) {
+                tasks.plugin.getLogger().log(Level.SEVERE, SAVE_FAILED, failure);
+            }
+            remaining = 20;
+            return false;
+        }
+        message = pendingFinish;
+        pendingFinish = null;
         hunt = null;
         remaining = Hunt.INTERVAL;
-        // Write the pending restorations first. Unloaded worlds keep theirs until they return.
-        dirty = !save(null);
+        dirty = false;
         reconcileRules();
         announce(message);
+        return true;
     }
 
     void tick() {
+        if (pendingFinish != null) {
+            if (--remaining == 0) finish(hunt, pendingFinish);
+            return;
+        }
         if (dirty && remaining % 20 == 0) dirty = !save(hunt);
         reconcileRules();
         if (--remaining == 0) {
@@ -184,6 +207,7 @@ final class HuntService {
     }
 
     void reconcileRules() {
+        if (pendingFinish != null) return;
         if (hunt == null && previous.isEmpty()) return;
         // Never disable a newly loaded world's rule before persisting its original value.
         if (hunt != null && captureRules()) dirty = !save(hunt);

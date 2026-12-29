@@ -28,7 +28,9 @@ final class ManhuntState extends SavedData {
             Codec.BOOL.optionalFieldOf("linked_transfer_pending", false).forGetter(state -> state.linkedTransferPending),
             Codec.STRING.optionalFieldOf("linked_death_generation").forGetter(state -> state.linkedDeathGeneration),
             UUIDUtil.CODEC.listOf().optionalFieldOf("excluded_dragon_defeats", List.of())
-                    .forGetter(state -> List.copyOf(state.excludedDragonDefeats))
+                    .forGetter(state -> List.copyOf(state.excludedDragonDefeats)),
+            UUIDUtil.CODEC.listOf().optionalFieldOf("pending_hunter_respawns", List.of())
+                    .forGetter(state -> List.copyOf(state.pendingHunterRespawns))
     ).apply(instance, ManhuntState::new));
     private static final SavedDataType<ManhuntState> TYPE = new SavedDataType<>(
             Identifier.fromNamespaceAndPath("manhunt", "state"), ManhuntState::new, CODEC, null);
@@ -43,15 +45,17 @@ final class ManhuntState extends SavedData {
     // Reading a new/legacy state marks it dirty, but its generated UUID is still provisional.
     private boolean identityEstablished;
     private Set<UUID> excludedDragonDefeats;
+    private final Set<UUID> pendingHunterRespawns;
     private int ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
 
     ManhuntState() {
-        this(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), List.of());
+        this(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), List.of(), List.of());
     }
 
     private ManhuntState(Optional<Hunt> hunt, Optional<Boolean> locatorBarBeforeHunt,
                          Optional<UUID> worldId, Optional<Completion> completedRun, boolean linkedTransferPending,
-                         Optional<String> linkedDeathGeneration, List<UUID> excludedDragonDefeats) {
+                         Optional<String> linkedDeathGeneration, List<UUID> excludedDragonDefeats,
+                         List<UUID> pendingHunterRespawns) {
         this.hunt = hunt;
         this.locatorBarBeforeHunt = hunt.isPresent() ? locatorBarBeforeHunt : Optional.empty();
         this.worldId = worldId.orElseGet(UUID::randomUUID);
@@ -61,6 +65,7 @@ final class ManhuntState extends SavedData {
         identityNeedsSave = worldId.isEmpty();
         identityEstablished = worldId.isPresent();
         this.excludedDragonDefeats = new HashSet<>(excludedDragonDefeats);
+        this.pendingHunterRespawns = new HashSet<>(pendingHunterRespawns);
     }
 
     static ManhuntState get(MinecraftServer server) {
@@ -99,14 +104,33 @@ final class ManhuntState extends SavedData {
         setDirty();
     }
 
+    void rememberHunterDeath(UUID player) {
+        if (pendingHunterRespawns.add(player)) setDirty();
+    }
+
+    boolean consumeHunterDeath(UUID player) {
+        if (!pendingHunterRespawns.remove(player)) return false;
+        setDirty();
+        return true;
+    }
+
     void awaitLinkedTransfer() {
+        pendingHunterRespawns.clear();
         linkedTransferPending = true;
         setDirty();
     }
 
     void restoreNetworkCheckpoint(ManhuntState saved) {
         worldId = saved.worldId;
-        hunt = saved.hunt;
+        // A successful native shutdown may follow a failed checkpoint write.
+        if (hunt.isPresent() && saved.hunt.isPresent() && hunt.get().runId().equals(saved.hunt.get().runId())) {
+            if (!hunt.get().runnerId().equals(saved.hunt.get().runnerId())) {
+                throw new IllegalArgumentException("Checkpoint changed the runner for an active run");
+            }
+            if (saved.hunt.get().snapshot() >= hunt.get().snapshot()) hunt = saved.hunt;
+        } else {
+            hunt = saved.hunt;
+        }
         completedRun = saved.completedRun;
         locatorBarBeforeHunt = saved.locatorBarBeforeHunt;
         linkedTransferPending = saved.linkedTransferPending;
@@ -115,6 +139,8 @@ final class ManhuntState extends SavedData {
         identityNeedsSave = false;
         identityEstablished = saved.hasEstablishedWorldIdentity();
         excludedDragonDefeats = new HashSet<>(saved.excludedDragonDefeats);
+        pendingHunterRespawns.clear();
+        pendingHunterRespawns.addAll(saved.pendingHunterRespawns);
         setDirty();
     }
 
@@ -128,7 +154,7 @@ final class ManhuntState extends SavedData {
 
     void start(ServerPlayer runner, UUID runId) {
         excludedDragonDefeats.clear();
-        hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), runId));
+        hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), runId, 0));
         completedRun = Optional.empty();
         locatorBarBeforeHunt = Optional.empty();
         ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
@@ -177,7 +203,9 @@ final class ManhuntState extends SavedData {
         if (--ticksUntilUpdate > 0) return false;
         ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
         if (runner != null && runner.isAlive() && isRunner(runner)) {
-            hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), hunt.orElseThrow().runId()));
+            Hunt active = hunt.orElseThrow();
+            hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner),
+                    active.runId(), Math.incrementExact(active.snapshot())));
             setDirty();
         }
         return true;
@@ -191,13 +219,15 @@ final class ManhuntState extends SavedData {
         return GlobalPos.of(runner.level().dimension(), runner.blockPosition().immutable());
     }
 
-    record Hunt(UUID runnerId, String runnerName, GlobalPos lastKnown, UUID runId) {
+    record Hunt(UUID runnerId, String runnerName, GlobalPos lastKnown, UUID runId, long snapshot) {
         static final Codec<Hunt> CODEC = RecordCodecBuilder.create(instance -> instance.group(
                 UUIDUtil.CODEC.fieldOf("runner_id").forGetter(Hunt::runnerId),
                 Codec.STRING.fieldOf("runner_name").forGetter(Hunt::runnerName),
                 GlobalPos.CODEC.fieldOf("last_known").forGetter(Hunt::lastKnown),
-                UUIDUtil.CODEC.optionalFieldOf("run_id").forGetter(hunt -> Optional.of(hunt.runId()))
-        ).apply(instance, (runnerId, name, position, runId) -> new Hunt(runnerId, name, position, runId.orElseGet(UUID::randomUUID))));
+                UUIDUtil.CODEC.optionalFieldOf("run_id").forGetter(hunt -> Optional.of(hunt.runId())),
+                Codec.LONG.optionalFieldOf("snapshot", 0L).forGetter(Hunt::snapshot)
+        ).apply(instance, (runnerId, name, position, runId, snapshot) ->
+                new Hunt(runnerId, name, position, runId.orElseGet(UUID::randomUUID), snapshot)));
     }
 
     record Completion(UUID runId, UUID runnerId, String runnerName, String outcome) {

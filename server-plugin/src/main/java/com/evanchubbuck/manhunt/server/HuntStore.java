@@ -12,6 +12,17 @@ import java.util.UUID;
 record HuntStore(Path file) {
     record State(Hunt hunt, Map<UUID, Boolean> previous) {}
 
+    private Path completionFile() {
+        return file.resolveSibling(file.getFileName() + ".ended");
+    }
+
+    // If replacing the main save fails, a run-scoped receipt can still protect a restart.
+    void recordCompletion(UUID run) throws IOException {
+        Properties receipt = new Properties();
+        receipt.setProperty("run", run.toString());
+        replace(completionFile(), receipt);
+    }
+
     State load() throws IOException {
         Properties data = new Properties();
         if (Files.notExists(file)) return new State(null, Map.of());
@@ -29,6 +40,13 @@ record HuntStore(Path file) {
                     Integer.parseInt(required(data, "x")), Integer.parseInt(required(data, "y")),
                     Integer.parseInt(required(data, "z")));
             if (!rules.containsKey(hunt.world())) throw new IOException("Missing original locator rule");
+            if (!Files.notExists(completionFile())) {
+                Properties receipt = new Properties();
+                try (var input = Files.newInputStream(completionFile())) {
+                    receipt.load(input);
+                }
+                if (hunt.run().equals(UUID.fromString(required(receipt, "run")))) return new State(null, rules);
+            }
             return new State(hunt, rules);
         } catch (IllegalArgumentException malformed) {
             throw new IOException("Invalid hunt file " + file, malformed);
@@ -63,6 +81,10 @@ record HuntStore(Path file) {
             data.setProperty("y", Integer.toString(hunt.y()));
             data.setProperty("z", Integer.toString(hunt.z()));
         }
+        replace(file, data);
+    }
+
+    private static void replace(Path file, Properties data) throws IOException {
         Files.createDirectories(file.getParent());
         Path temp = Files.createTempFile(file.getParent(), "manhunt-", ".tmp");
         try {
