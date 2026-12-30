@@ -2,6 +2,10 @@ package com.evanchubbuck.manhunt.velocity;
 
 import com.evanchubbuck.manhunt.network.NetworkFiles;
 import com.evanchubbuck.manhunt.network.NetworkFiles.Phase;
+import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.player.ServerConnectedEvent;
+import com.velocitypowered.api.event.player.ServerPostConnectEvent;
+import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.proxy.ConnectionRequestBuilder;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -354,6 +358,244 @@ class RotationCoordinatorTest {
         assertEquals(1, new ControllerStore(fixture.statePath).load().selections.get(originalRequest.runnerId()));
     }
 
+    @Test
+    void preConnectPreservesDenialsAndOnlyHoldsRealAdmissions() throws Exception {
+        Fixture f = new Fixture();
+        f.ready("a", 0);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        Player denied = activePlayer();
+        var event = new ServerPreConnectEvent(denied, f.servers.get("b"), null);
+        event.setResult(ServerPreConnectEvent.ServerResult.denied());
+        c.admit(event);
+        assertFalse(event.getResult().isAllowed());
+        Player pending = activePlayer();
+        var allowed = new ServerPreConnectEvent(pending, f.servers.get("b"), null);
+        c.admit(allowed);
+        assertEquals(f.servers.get("a"), allowed.getResult().getServer().orElseThrow());
+        f.completed("a", UUID.randomUUID(), 0);
+        c.tick();
+        c.rejected(pending, f.servers.get("b"));
+        c.tick();
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+        c.rejected(pending, f.servers.get("a"));
+        c.tick();
+        assertTrue(Files.exists(f.file("a", "reset.request.json")));
+    }
+
+    @Test
+    void delayedLoginBlocksStartAndResetUntilItsOwnArrival() throws Exception {
+        Fixture f = new Fixture();
+        Player runner = f.addPlayer("a"), hunter = f.addPlayer("a"), late = f.addPlayer("a");
+        f.players.remove(late);
+        f.members.get("a").remove(late);
+        f.write("a", Phase.RUNNING, runner.getUniqueId(), 2, NOW);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        var source = late.getCurrentServer();
+        when(late.getCurrentServer()).thenReturn(Optional.empty());
+        c.admit(new ServerPreConnectEvent(late, f.servers.get("a"), null));
+        when(late.getCurrentServer()).thenReturn(source);
+        f.completed("a", runner.getUniqueId(), 2);
+        c.tick();
+        f.complete(runner, true, true);
+        f.complete(hunter, true, true);
+        f.completed("a", runner.getUniqueId(), 0);
+        f.ready("b", 2);
+        c.tick();
+        c.tick();
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+
+        f.dispatch(c, new ServerPostConnectEvent(late, null));
+        assertTrue(new ControllerStore(f.statePath).load().transition.requiredParticipants.contains(late.getUniqueId()));
+        f.players.add(late);
+        f.members.get("a").add(late);
+        c.tick();
+        verify(late).createConnectionRequest(f.servers.get("b"));
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+        f.complete(late, true, true);
+        f.ready("b", 3);
+        c.tick();
+        assertTrue(Files.exists(f.file("b", "start.request.json")));
+        assertTrue(Files.exists(f.file("a", "reset.request.json")));
+    }
+
+    @Test
+    void occupancyAfterLastFutureReopensEvacuationBeforeRunnerSelection() throws Exception {
+        Fixture f = new Fixture();
+        Player runner = f.addPlayer("a"), hunter = f.addPlayer("a");
+        f.completed("a", runner.getUniqueId(), 2);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        f.complete(runner, true, true);
+        f.complete(hunter, true, true);
+        var late = f.addPlayer("a");
+        f.completed("a", runner.getUniqueId(), 1);
+        f.ready("b", 2);
+        c.tick();
+        verify(late).createConnectionRequest(f.servers.get("b"));
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void briefReconnectDuringAnotherTransferSurvivesRestartOnlyForReservedWorld(boolean wrongWorld) throws Exception {
+        Fixture f = new Fixture();
+        Player runner = f.addPlayer("a"), hunter = f.addPlayer("a");
+        f.completed("a", runner.getUniqueId(), 2);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        f.complete(hunter, false, false);
+        f.players.remove(hunter);
+        f.members.get("a").remove(hunter);
+        UUID world = f.worlds.get("b");
+        if (wrongWorld) f.worlds.put("b", UUID.randomUUID());
+        f.ready("b", 1);
+        // The reconnect completes and leaves entirely between coordinator polls.
+        var session = activePlayer();
+        UUID hunterId = hunter.getUniqueId();
+        when(session.getUniqueId()).thenReturn(hunterId);
+        c.admit(new ServerPreConnectEvent(session, f.servers.get("b"), null));
+        var connected = mock(ServerConnection.class);
+        when(connected.getServer()).thenReturn(f.servers.get("b"));
+        when(session.getCurrentServer()).thenReturn(Optional.of(connected));
+        f.dispatch(c, new ServerPostConnectEvent(session, null));
+        c.disconnected(session);
+        f.worlds.put("b", world);
+        f.ready("b", 0);
+        f.complete(runner, true, true);
+        f.completed("a", runner.getUniqueId(), 0);
+        f.ready("b", 1);
+        var restored = f.controller();
+        restored.tick();
+        assertEquals(!wrongWorld, Files.exists(f.file("a", "reset.request.json")));
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+    }
+
+    @Test
+    void cancelledLoginCannotBlockEvacuationOrCancelAnotherSession() throws Exception {
+        Fixture f = new Fixture();
+        f.ready("a", 0);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        Player old = mock(Player.class), current = activePlayer();
+        UUID id = UUID.randomUUID();
+        when(old.getUniqueId()).thenReturn(id);
+        when(current.getUniqueId()).thenReturn(id);
+        c.admit(new ServerPreConnectEvent(current, f.servers.get("a"), null));
+        c.disconnected(old);
+        var delayed = new ServerPreConnectEvent(old, f.servers.get("a"), null);
+        c.admit(delayed);
+        assertFalse(delayed.getResult().isAllowed());
+        f.completed("a", id, 0);
+        c.tick();
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+        c.disconnected(current);
+        c.tick();
+        assertTrue(Files.exists(f.file("a", "reset.request.json")));
+    }
+
+    private static Player activePlayer() {
+        var player = mock(Player.class);
+        when(player.isActive()).thenReturn(true);
+        return player;
+    }
+
+    @Test
+    void connectedEventBeforeFailedLoginIsNotProofOfArrival() throws Exception {
+        Fixture f = new Fixture();
+        Player runner = f.addPlayer("a"), hunter = f.addPlayer("a");
+        f.completed("a", runner.getUniqueId(), 2);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        f.complete(runner, true, true);
+        f.dispatch(c, new ServerConnectedEvent(hunter, f.servers.get("b"), f.servers.get("a")));
+        f.players.remove(hunter);
+        f.members.get("a").remove(hunter);
+        c.disconnected(hunter);
+        f.complete(hunter, false, false);
+        f.addPlayer("b");
+        f.completed("a", runner.getUniqueId(), 0);
+        f.ready("b", 2);
+        var restored = f.controller();
+        restored.tick();
+        restored.tick();
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lateSourceDisconnectBeforePostConnectStillRequiresTransfer(boolean disconnectNotified) throws Exception {
+        Fixture f = new Fixture();
+        f.ready("a", 0);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        Player late = activePlayer();
+        UUID id = UUID.randomUUID();
+        when(late.getUniqueId()).thenReturn(id);
+        c.admit(new ServerPreConnectEvent(late, f.servers.get("a"), null));
+        f.completed("a", UUID.randomUUID(), 0);
+        c.tick();
+        f.addPlayer("b");
+        f.addPlayer("b");
+        f.ready("b", 2);
+
+        // The source login succeeded and went away before Velocity delivered post-connect.
+        var source = mock(ServerConnection.class);
+        when(source.getServer()).thenReturn(f.servers.get("a"));
+        when(late.getCurrentServer()).thenReturn(Optional.of(source));
+        when(late.isActive()).thenReturn(false);
+        if (disconnectNotified) c.disconnected(late);
+        c.tick();
+        c.tick();
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+        assertFalse(Files.exists(f.file("b", "start.request.json")));
+        assertTrue(new ControllerStore(f.statePath).load().transition.requiredParticipants.contains(id));
+
+        var replacement = activePlayer();
+        when(replacement.getUniqueId()).thenReturn(id);
+        c.admit(new ServerPreConnectEvent(replacement, f.servers.get("b"), null));
+        var destination = mock(ServerConnection.class);
+        when(destination.getServer()).thenReturn(f.servers.get("b"));
+        when(replacement.getCurrentServer()).thenReturn(Optional.of(destination));
+        f.dispatch(c, new ServerPostConnectEvent(replacement, null));
+        f.dispatch(c, new ServerPostConnectEvent(late, null));
+        var restored = f.controller();
+        restored.tick();
+        restored.tick();
+        assertTrue(Files.exists(f.file("a", "reset.request.json")));
+        assertTrue(Files.exists(f.file("b", "start.request.json")));
+    }
+
+    @Test
+    void kickRedirectToPreviousServerCountsAsAdmissionUntilInactive() throws Exception {
+        Fixture f = new Fixture();
+        f.ready("a", 0);
+        f.ready("b", 0);
+        var c = f.controller();
+        c.tick();
+        Player fallback = activePlayer();
+        var event = new ServerPreConnectEvent(fallback, f.servers.get("b"), f.servers.get("a"));
+        c.admit(event);
+        assertEquals(f.servers.get("a"), event.getResult().getServer().orElseThrow());
+        f.completed("a", UUID.randomUUID(), 0);
+        c.tick();
+        assertFalse(Files.exists(f.file("a", "reset.request.json")));
+        when(fallback.isActive()).thenReturn(false);
+        c.tick();
+        assertTrue(Files.exists(f.file("a", "reset.request.json")));
+    }
+
     private final class Fixture {
         final ProxyServer proxy = mock(ProxyServer.class);
         final Map<String, RegisteredServer> servers = new LinkedHashMap<>();
@@ -384,13 +626,14 @@ class RotationCoordinatorTest {
         }
 
         Player addPlayer(String backend) {
-            Player player = mock(Player.class);
+            Player player = activePlayer();
             UUID id = UUID.randomUUID();
             when(player.getUniqueId()).thenReturn(id);
             when(player.getUsername()).thenReturn("Player-" + players.size());
             var current = new AtomicReference<>(backend);
             playerBackends.put(id, current);
             ServerConnection connection = mock(ServerConnection.class);
+            when(connection.getServer()).thenAnswer(ignored -> servers.get(current.get()));
             when(connection.getServerInfo()).thenAnswer(ignored -> servers.get(current.get()).getServerInfo());
             when(player.getCurrentServer()).thenReturn(Optional.of(connection));
             ConnectionRequestBuilder builder = mock(ConnectionRequestBuilder.class);
@@ -423,6 +666,19 @@ class RotationCoordinatorTest {
             NetworkFiles.writeAtomic(file(name, "status.json"), new NetworkFiles.Status(1, name, worlds.get(name), boots.get(name),
                     phase, phase == Phase.READY ? null : runs.get(name), runner,
                     phase == Phase.READY ? null : "Runner", phase == Phase.COMPLETED ? "runner_died" : null, count, time));
+        }
+
+        // Exercise the plugin's actual subscriptions, including which event qualifies as success.
+        void dispatch(RotationCoordinator coordinator, Object event) throws Exception {
+            var plugin = new ManhuntVelocityPlugin(proxy, LoggerFactory.getLogger("test"), temporary);
+            var field = ManhuntVelocityPlugin.class.getDeclaredField("coordinator");
+            field.setAccessible(true);
+            field.set(plugin, coordinator);
+            for (var method : ManhuntVelocityPlugin.class.getDeclaredMethods()) {
+                if (method.isAnnotationPresent(Subscribe.class) && method.getParameterTypes()[0].isInstance(event)) {
+                    method.invoke(plugin, event);
+                }
+            }
         }
 
         RotationCoordinator controller() throws Exception {

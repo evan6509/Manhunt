@@ -61,6 +61,11 @@ manual stops end the hunt in place.
   The plugin writes via an atomic file replacement. It resumes an active hunt
   and its last snapshot after restart, starting a new 1,200-tick interval.
   A malformed save disables the plugin and is preserved for recovery.
+- If saving a stop or win fails, the plugin reports the failure, blocks new
+  hunts and retries every 20 ticks. Preserve the matching `.properties.ended`
+  file with the save if present. This receipt prevents a completed run from
+  resuming if the main save could not be replaced. If both writes fail, keep
+  the server running and restore storage access so the retry can succeed.
 - On Folia the global scheduler owns state, the clock and game rules. Player
   work follows the entity scheduler, so samples and delivery can take extra
   ticks while a region is delayed or a player is moving between regions.

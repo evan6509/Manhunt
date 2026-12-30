@@ -281,6 +281,51 @@ class HuntTest {
     }
 
     @Test
+    void failedStopCannotBeAcknowledgedOrReplacedAndRetriesAfterStorageRecovers() throws IOException {
+        start();
+        var original = service.current();
+        var previous = Files.move(store.file(), directory.resolve("previous"));
+        Files.createDirectory(store.file());
+        service.stop(message -> assertTrue(message.contains("Retrying")));
+        assertEquals(original, service.current());
+        assertFalse(locator.get());
+        service.start("Alex", message -> assertTrue(message.contains("already running")));
+        advance(20);
+        Files.delete(store.file());
+        Files.move(previous, store.file());
+        // Even before the next retry, recovery sees the durable receipt for this run.
+        assertNull(store.load().hunt());
+        advance(20);
+        assertNull(service.current());
+        assertTrue(locator.get());
+        reload();
+        assertNull(service.current());
+        start();
+        var next = service.current();
+        reload();
+        assertEquals(next, service.current(), "An earlier completion cannot cancel a different run");
+    }
+
+    @Test
+    void failedWinRetainsThePendingResultWhenAllWritesAreUnavailable() throws IOException {
+        store = new HuntStore(directory.resolve("volume/hunt.properties"));
+        reload();
+        start();
+        Path volume = store.file().getParent();
+        Path detached = Files.move(volume, directory.resolve("detached"));
+        Files.createFile(volume);
+        service.death(runner);
+        assertTrue(service.status().contains("Retrying"));
+        assertFalse(locator.get());
+        Files.delete(volume);
+        Files.move(detached, volume);
+        advance(20);
+        reload();
+        assertNull(service.current());
+        assertTrue(locator.get());
+    }
+
+    @Test
     void malformedStoreIsNeverSilentlyOverwritten() throws IOException {
         Files.writeString(store.file(), "active=true\nrun=broken");
         assertThrows(IOException.class, store::load);
