@@ -23,6 +23,7 @@ final class ManhuntCommands {
 
     static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("manhunt")
+                .requires(source -> LinkedHardcoreCompat.active())
                 .executes(context -> status(context.getSource()))
                 .then(Commands.literal("start")
                         .requires(source -> source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
@@ -32,7 +33,9 @@ final class ManhuntCommands {
                                 throw (LinkedHardcoreCompat.waiting(context.getSource().getServer())
                                         ? WAITING_FOR_LINKED_WORLD : WAITING_FOR_WORLD).create();
                             }
-                            if (!ManhuntService.start(context.getSource().getServer(), EntityArgument.getPlayer(context, "player"))) {
+                            var runner = EntityArgument.getPlayer(context, "player");
+                            if (!runner.isAlive()) throw error("The runner must respawn before starting.").create();
+                            if (!ManhuntService.start(context.getSource().getServer(), runner)) {
                                 throw START_FAILED.create();
                             }
                             context.getSource().sendSuccess(() -> Component.literal("Manhunt started."), true);
@@ -66,7 +69,9 @@ final class ManhuntCommands {
                     ? LinkedHardcoreCompat.waiting(source.getServer())
                             ? "Waiting for Linked Hardcore to transfer everyone to a fresh world."
                             : "Waiting for the fresh world and automatic runner selection."
-                    : "No manhunt is running. Use /manhunt start <player>."), false);
+                    : LinkedHardcoreCompat.installed() && state.completedRun().isEmpty()
+                            ? "Manhunt starts automatically with two living survival players."
+                            : "No manhunt is running. Use /manhunt start <player>."), false);
         } else {
             var hunt = state.hunt().orElseThrow();
             boolean online = source.getServer().getPlayerList().getPlayer(hunt.runnerId()) != null;

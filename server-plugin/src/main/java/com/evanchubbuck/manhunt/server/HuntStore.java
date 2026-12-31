@@ -12,6 +12,14 @@ import java.util.UUID;
 record HuntStore(Path file) {
     record State(Hunt hunt, Map<UUID, Boolean> previous) {}
 
+    private Path terminal() { return file.resolveSibling(file.getFileName() + ".finished"); }
+
+    // Independent, run-scoped evidence survives a failed replacement of the main file.
+    void markFinished(UUID run) throws IOException {
+        Files.writeString(terminal(), run.toString(), java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING, java.nio.file.StandardOpenOption.SYNC);
+    }
+
     State load() throws IOException {
         Properties data = new Properties();
         if (Files.notExists(file)) return new State(null, Map.of());
@@ -29,6 +37,9 @@ record HuntStore(Path file) {
                     Integer.parseInt(required(data, "x")), Integer.parseInt(required(data, "y")),
                     Integer.parseInt(required(data, "z")));
             if (!rules.containsKey(hunt.world())) throw new IOException("Missing original locator rule");
+            if (!Files.notExists(terminal()) && hunt.run().equals(UUID.fromString(Files.readString(terminal())))) {
+                return new State(null, rules);
+            }
             return new State(hunt, rules);
         } catch (IllegalArgumentException malformed) {
             throw new IOException("Invalid hunt file " + file, malformed);
@@ -68,6 +79,9 @@ record HuntStore(Path file) {
         try {
             try (var out = Files.newOutputStream(temp)) {
                 data.store(out, "Manhunt");
+            }
+            try (var channel = java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE)) {
+                channel.force(true);
             }
             Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {

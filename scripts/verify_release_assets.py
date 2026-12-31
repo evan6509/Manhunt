@@ -23,7 +23,7 @@ def verify(directory, version=None):
     docker_name = f"manhunt-docker-{full_version}.zip"
     second_name = f"manhunt-{version}+mc26.3.jar"
     expected = {mod_name, second_name, plugin_name, docker_name}
-    server = server_assets(directory)
+    server = server_assets(directory, version)
     expected.update(jar.name for jar in server)
     present = {path.name for path in directory.iterdir()}
     if not expected <= present or present - expected - {"CHANGELOG.md", "SHA256SUMS"}:

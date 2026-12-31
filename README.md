@@ -32,13 +32,13 @@ API on the host.
 
 | Command | Effect | Permission |
 | --- | --- | --- |
-| `/manhunt start <player>` | Choose an online runner, give everyone else a compass, and disable the locator bar. | Operator level 2 / cheats |
-| `/manhunt stop` | End the hunt and restore its settings; in the Docker network, move everyone into the next fresh world. | Operator level 2 / cheats |
+| `/manhunt start <player>` | Choose a living online runner, give everyone else a compass, and disable the locator bar. | Operator level 2 / cheats |
+| `/manhunt stop` | Restore hunt settings. Linked Hardcore keeps the current world. Only the separate Manhunt network rotates on stop. | Operator level 2 / cheats |
 | `/manhunt status` or `/manhunt` | Show the runner and time until the next snapshot. | Everyone |
 | `/manhunt compass` | Recover a lost compass; reuse one already carried. | Hunters |
 
-Example: `/manhunt start Steve`. Player names have tab completion. A hunt can
-start with only the runner online; players who join later become hunters.
+Example: `/manhunt start Steve`. Player names have tab completion. A manual hunt can
+start with only the runner online, and players who join later become hunters.
 Stop the current hunt before choosing a different runner.
 
 ## Tracking rules
@@ -68,7 +68,10 @@ Stop the current hunt before choosing a different runner.
   `/manhunt stop` restores the setting from before the hunt; if it was already
   off, it stays off. The previous setting is saved with the hunt.
 - `/manhunt compass` has no cooldown, so hunters can request replacements
-  whenever needed.
+  whenever needed. Repeated requests reuse a nearby owned drop if the inventory
+  is full. Issued trackers use the vanilla compass model on a recovery compass
+  so they cannot pay for compass recipes or trades. Trackers in the runner's
+  private inventory and trackers found after a hunt ends are removed.
 - Runner death gives the hunters a win. An Ender Dragon defeat credited to the
   runner gives the runner a win. Hunter deaths do not end the hunt.
   A dragon already dying when a hunt starts cannot win that hunt, including
@@ -111,6 +114,9 @@ remain in the backend's `archive/` directory for recovery.
 For a manual installation, put the Velocity plugin in the proxy's `plugins/`
 directory, install the Fabric mod and FabricProxy-Lite on every backend, and
 configure the shared-volume status paths as described in the Docker guide.
+Set `pause-when-empty-seconds=0` on every backend to keep empty worlds routable.
+Keep network worlds separate from standalone saves. The bridge rejects a
+standalone startup when the world contains a network checkpoint.
 The bridge defaults to disabled for standalone installations. Its generated
 `config/manhunt/network.json` controls `enabled`, `serverId`, and
 `controlDirectory`. Modern forwarding uses an authenticated proxy and a shared
@@ -123,13 +129,35 @@ The development branch automatically detects the Fabric mod from
 Manhunt JAR built from this branch on **every Linked Hardcore backend**,
 alongside Linked Hardcore and
 Fabric API **0.156.0+26.2 or newer for 26.2**, or **0.165.0+26.3 or newer for
-26.3**. Use a Linked Hardcore artifact built for the same Minecraft target. The 26.2
-and 26.3 companion integration GameTests and exact artifact hashes are recorded
-in [compatibility validation](docs/COMPATIBILITY.md).
-Keep your existing Linked Hardcore
-proxy configuration and reset executor, but update both mods on every backend
-and the Linked Hardcore proxy together to the compatible durable-outbox protocol
-(contract version 3). No Manhunt plugin belongs on that
+26.3**. Use a Linked Hardcore artifact built for the same Minecraft target.
+[Compatibility validation](docs/COMPATIBILITY.md) records historical builds.
+
+### Choosing a modifier
+
+Manhunt, Shared Vitals and Death Swap can stay installed together on every
+Linked Hardcore backend. For the full set on 26.3, use Fabric Loader 0.19.5
+or later to satisfy Shared Vitals. Linked Hardcore owns the selection and the reset.
+With multiple modifiers installed, a new setup defaults to `none`. With just
+Manhunt installed, a new setup selects it automatically.
+
+- Use `/linkedhardcore modifier manhunt` to select Manhunt.
+- Use `/linkedhardcore modifier status` to see the current and pending modes.
+- Select `sharedvitals`, `deathswap` or `none` with the same command to switch
+  modes or play ordinary Linked Hardcore.
+
+Changes during play take effect on the next fresh run. Inactive Manhunt
+leaves commands, player modes, inventories, locator rules, deaths and
+transfers alone. Its network bridge stays idle. A missing selector API
+with multiple installed modifiers disables Manhunt. Upgrade Linked Hardcore
+before running this combination.
+
+### Companion requirements
+
+The older death-only companions cannot report dragon victories.
+Keep your existing Linked Hardcore proxy configuration and reset executor.
+Update both mods on every backend and the Linked Hardcore proxy together
+for protocol 4, including `prepareRunCompletion(UUID, String)` and dragon
+victory acknowledgements. Active Manhunt requires the victory API when it initializes. Keep the Manhunt plugin off that
 proxy. Leave `enabled` set to `false` in `config/manhunt/network.json`;
 starting both world controllers together is rejected with a configuration error.
 
@@ -143,18 +171,30 @@ initiated by the proxy on another backend also closes the local hunt.
 
 Death reports recover after backend restart, including a crash between saving
 Manhunt's completion latch and the first send. Only a matching world-scoped ACK
-clears the durable outbox. This requires the updated companion preparation API;
-old ambiguous runner-death latches fail closed for operator reconciliation.
+ends retries for that event. The companion retains the terminal identity.
+This requires the updated companion preparation API.
+Old ambiguous runner-death latches fail closed for operator reconciliation.
 See [delivery ordering, upgrade rules, and durability limits](docs/LINKED_HARDCORE.md).
 
-Start a hunt with `/manhunt start <runner>` in each fresh world. Automatic
-runner selection belongs to Manhunt's separate Velocity stack and is not
-available through the current Linked Hardcore protocol. Dragon victory and
-`/manhunt stop` end the hunt **in the current world**: Linked Hardcore currently
-supports death-triggered transfers only, so Manhunt does not fabricate deaths
-to request a transfer. Outside a hunt, ordinary Linked Hardcore rules apply:
-any player's death can end its shared run. Separate simultaneous backends have
-separate Manhunt runner selections and snapshots.
+With Manhunt selected, a fresh world starts a hunt automatically when at least two living survival
+players are online. Once per second, Manhunt checks for eligible players.
+It excludes the preceding runner, prefers those with the fewest turns and
+breaks ties randomly. A saved hunt resumes with its original runner. Players
+who join later become hunters. Operators can still choose a runner manually
+with `/manhunt start <runner>`, which also counts as a turn.
+
+The standard Linked Hardcore Docker backends share
+`/lh/manhunt/linked-runners.json`. For other deployments, point
+`MANHUNT_HISTORY_DIR` on all backends at the same writable directory outside
+the worlds, on storage supporting file locks and atomic replacement. Otherwise
+each backend keeps its own history in `config/manhunt/`.
+
+A dragon defeat credited to the runner ends the linked run. Linked Hardcore
+transfers the group and resets the world without adding a death.
+**`/manhunt stop` aborts only the hunt.** It restores the locator bar and
+leaves automatic starts paused in that world, even after a restart. Start
+another hunt manually or wait for a fresh world. Outside a hunt, including
+while waiting for two players, any death can end the Linked Hardcore run.
 
 For the existing Linked Hardcore Docker deployment, stop its backend containers
 and copy the Manhunt JAR into each persistent backend's `mods/` directory
@@ -200,6 +240,16 @@ This loads the actual companion (with Fabric API 0.156.0+26.2 for 26.2) and test
 transformed death-report and transfer code. Its report is
 `build/gametest-linked-hardcore-results.xml`. The external JAR is used only by
 the test runtime and is never bundled in the installable Manhunt JAR.
+
+The companion test task writes a test-only server ID and modifier selection
+under its disposable GameTest directory. Active cases use a separate real
+companion messenger and outbox for each simulated world generation. Restart
+checks reopen that same journal. For the inactive suite, add
+`-PinactiveManhunt`. This selects `none`. To also load the other modifiers,
+pass matching JARs via `-PmodifierJars=/path/to/shared.jar:/path/to/deathswap.jar`
+(on Windows, separate paths with a semicolon). The suite tests command and hook
+isolation and refreshes the selection to simulate a standby login. Run it
+only in a disposable directory, with `MANHUNT_HISTORY_DIR` unset.
 
 The default build includes the Velocity plugin's unit tests. To check the
 Docker rotation controller separately, run:

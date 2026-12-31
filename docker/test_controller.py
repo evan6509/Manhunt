@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import json
+import struct
+import uuid
 import os
 import tempfile
 import subprocess
@@ -42,6 +44,34 @@ class ResetFixtures(unittest.TestCase):
                        "bootId": BOOT, "phase": "RESETTING", "runId": RUN,
                        "runnerId": RUNNER, "runnerName": "Runner", "outcome": "RUNNER_DIED",
                        "playerCount": 0, "updatedAt": NOW * 1000}
+
+        self.checkpoint = self.world / "manhunt-network.json"
+        words = lambda value: list(struct.unpack(">4i", uuid.UUID(value).bytes))
+        self.state = {"world_id": words(WORLD), "completed_run": {
+            "run_id": words(RUN), "runner_id": words(RUNNER),
+            "runner_name": "Runner", "outcome": "RUNNER_DIED"}}
+        self.checkpoint.write_text(json.dumps({"schemaVersion": 1, "state": self.state}))
+
+    def test_boot_checks_actual_world_even_after_prepare(self):
+        for journal in (False, True):
+            for invalid in (None, {"world_id": list(struct.unpack(">4i", uuid.UUID(OTHER_WORLD).bytes))},
+                            {"hunt": {}}, {"completed_run": {}}, {"world_id": [True, 0, 0, 0]},
+                            {"completed_run": self.state["completed_run"] | {"run_id": self.state["world_id"]}}):
+                with self.subTest(journal=journal, invalid=invalid):
+                    self.backend.journal_file.unlink(missing_ok=True)
+                    self.write_mailbox()
+                    self.checkpoint.write_text(json.dumps({"schemaVersion": 1, "state": self.state}))
+                    if journal:
+                        self.backend.prepare()
+                        self.backend.request_file.unlink()
+                        self.backend.status_file.unlink()
+                    if invalid is None:
+                        self.checkpoint.unlink()
+                    else:
+                        self.checkpoint.write_text(json.dumps({"schemaVersion": 1, "state": self.state | invalid}))
+                    with self.assertRaises(controller.UnsafeReset):
+                        self.backend.recover(process_alive=False)
+                    self.assert_preserved()
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -234,6 +264,13 @@ class ResetFixtures(unittest.TestCase):
             with self.subTest(server_id=server_id):
                 with self.assertRaises(controller.UnsafeReset):
                     controller.ResetController(self.root, server_id)
+
+    def test_empty_backends_keep_ticking(self):
+        path = self.backend.data_dir / "server.properties"
+        path.write_text("pause-when-empty-seconds=60\npause-when-empty-seconds 60\n")
+        controller.update_properties(self.backend.data_dir, controller.BACKEND_PROPERTIES)
+        self.assertEqual(["pause-when-empty-seconds=0"], [line for line in path.read_text().splitlines()
+                                                        if line.startswith("pause-when-empty-seconds")])
 
     def test_property_updates_preserve_operator_settings(self):
         path = self.backend.data_dir / "server.properties"

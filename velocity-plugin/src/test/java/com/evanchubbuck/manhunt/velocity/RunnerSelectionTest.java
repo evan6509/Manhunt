@@ -1,5 +1,6 @@
 package com.evanchubbuck.manhunt.velocity;
 
+import com.evanchubbuck.manhunt.network.RunnerSelection;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;

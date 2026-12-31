@@ -34,7 +34,8 @@ def verify(directory, version=None, companion_jars=()):
         if metadata.get("main") != MAIN_CLASS:
             raise ValueError("Velocity plugin entrypoint does not match this build")
         names = set(jar.namelist())
-        expected = {"LICENSE", MAIN_CLASS.replace(".", "/") + ".class", SHARED_CLASS}
+        expected = {"LICENSE", MAIN_CLASS.replace(".", "/") + ".class", SHARED_CLASS,
+                    "com/evanchubbuck/manhunt/network/RunnerSelection.class"}
         if missing := expected - names:
             raise ValueError(f"Missing Velocity plugin files: {sorted(missing)}")
         if "fabric.mod.json" in names or any("gametest" in name.lower() or name.endswith(("Test.class", "Tests.class"))

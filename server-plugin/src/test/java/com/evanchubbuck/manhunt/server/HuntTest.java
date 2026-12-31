@@ -281,6 +281,76 @@ class HuntTest {
     }
 
     @Test
+    void trackersCannotPayForRecipesOrTrades() {
+        var tracker = mock(ItemStack.class);
+        var meta = mock(CompassMeta.class);
+        var data = mock(PersistentDataContainer.class);
+        when(tracker.getType()).thenReturn(Material.COMPASS);
+        when(tracker.hasItemMeta()).thenReturn(true);
+        when(tracker.getItemMeta()).thenReturn(meta);
+        when(meta.getPersistentDataContainer()).thenReturn(data);
+        when(data.get(any(), eq(PersistentDataType.BYTE))).thenReturn((byte) 1);
+        var craft = mock(org.bukkit.event.inventory.PrepareItemCraftEvent.class);
+        var grid = mock(CraftingInventory.class);
+        when(craft.getInventory()).thenReturn(grid);
+        when(grid.getMatrix()).thenReturn(new ItemStack[]{null, tracker});
+        events.prepare(craft);
+        verify(grid).setResult(null);
+        var trade = mock(org.bukkit.event.inventory.InventoryClickEvent.class);
+        var merchant = mock(MerchantInventory.class);
+        when(trade.getInventory()).thenReturn(merchant);
+        when(trade.getRawSlot()).thenReturn(2);
+        when(merchant.getItem(1)).thenReturn(tracker);
+        events.trade(trade);
+        verify(trade).setCancelled(true);
+    }
+
+    @Test
+    void failedCompletionBlocksNewRunAndShutdownRetries() throws IOException {
+        start();
+        Path backup = directory.resolve("active");
+        Files.move(store.file(), backup);
+        Files.createDirectory(store.file());
+        service.stop(reply -> assertTrue(reply.contains("pending")));
+        service.start("Alex", reply -> assertTrue(reply.contains("pending")));
+        Files.delete(store.file());
+        Files.move(backup, store.file());
+        assertNull(store.load().hunt(), "terminal record overrides old active file");
+        service.shutdown();
+        assertTrue(Files.readString(store.file()).contains("active=false"));
+        reload();
+        assertTrue(locator.get());
+    }
+
+    @Test
+    void enforceDurableRulesDuringSnapshotOutage() throws IOException {
+        start();
+        Files.delete(store.file());
+        Files.createDirectory(store.file());
+        when(runner.getLocation()).thenReturn(new Location(overworld, 55, 63, 8));
+        advance(1200);
+        locator.set(true);
+        advance(1);
+        assertFalse(locator.get());
+    }
+
+    @Test
+    void restoredRuleSurvivesReloadFromLastActiveWorldSave() throws IOException {
+        var data = mock(PersistentDataContainer.class);
+        when(overworld.getPersistentDataContainer()).thenReturn(data);
+        start();
+        var marker = new NamespacedKey(plugin, "locator_original");
+        verify(data).set(marker, PersistentDataType.BYTE, (byte) 1);
+        service.stop(ignored -> {});
+        verify(data).remove(marker);
+        assertTrue(store.load().previous().isEmpty());
+        locator.set(false);
+        when(data.get(marker, PersistentDataType.BYTE)).thenReturn((byte) 1);
+        reload();
+        assertTrue(locator.get());
+    }
+
+    @Test
     void malformedStoreIsNeverSilentlyOverwritten() throws IOException {
         Files.writeString(store.file(), "active=true\nrun=broken");
         assertThrows(IOException.class, store::load);

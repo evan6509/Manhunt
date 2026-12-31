@@ -11,6 +11,8 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,13 +40,7 @@ public final class ManhuntLinkedHardcoreGameTests {
             } else {
                 ManhuntService.afterDeath(runner, runner.damageSources().generic());
             }
-            var nativeFile = net.minecraft.world.level.dimension.DimensionType.getStorageFolder(
-                    net.minecraft.world.level.Level.OVERWORLD,
-                    f.server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT))
-                    .resolve("data/manhunt/state.dat");
-            var tag = net.minecraft.nbt.NbtIo.readCompressed(nativeFile, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
-            var loaded = ManhuntState.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE,
-                    tag.getCompoundOrEmpty("data")).getOrThrow();
+            var loaded = readState(f.server);
             helper.assertTrue(loaded.linkedTransferPending(), "Crash point is after the native latch commit");
             helper.assertValueEqual(f.deathFrames(), 0, "Crash point is before the first companion send");
             LinkedHardcoreCompat.onServerStopped(f.server);
@@ -90,9 +86,7 @@ public final class ManhuntLinkedHardcoreGameTests {
         try (var f = new ManhuntGameTests.Fixture(helper, true)) {
             var runner = f.player();
             ManhuntService.start(f.server, runner);
-            var directory = (java.nio.file.Path) Class.forName("dev.linkedhardcore.fabric.config.ModConfig")
-                    .getField("CONFIG_DIR").get(null);
-            var file = directory.resolve("death-outbox.json");
+            var file = journal;
             byte[] previous = java.nio.file.Files.exists(file) ? java.nio.file.Files.readAllBytes(file) : null;
             java.nio.file.Files.deleteIfExists(file);
             java.nio.file.Files.createDirectory(file);
@@ -140,7 +134,7 @@ public final class ManhuntLinkedHardcoreGameTests {
             helper.assertTrue(LinkedHardcoreCompat.installed(), "Actual Linked Hardcore must be loaded");
             var runner = f.player();
             var hunter = f.player();
-            var messenger = messenger();
+            var messenger = liveMessenger();
             ManhuntService.start(f.server, runner);
             report(messenger, hunter);
             helper.assertTrue(pending(messenger).isEmpty(), "Hunter death never queues a proxy death report");
@@ -149,7 +143,7 @@ public final class ManhuntLinkedHardcoreGameTests {
             helper.assertTrue(pending(messenger).containsKey(runner.getUUID()), "Only the runner is reported");
             helper.assertTrue(f.state.linkedTransferPending(), "Runner death closes the source");
             helper.assertTrue(f.state.hunt().isEmpty(), "Runner death ends the hunt");
-            clearOutbox(f.server);
+            acknowledgeDeaths(f.server);
             report(messenger, runner);
             report(messenger, hunter);
             helper.assertTrue(pending(messenger).isEmpty(), "Duplicate and teammate reports stay suppressed");
@@ -162,7 +156,7 @@ public final class ManhuntLinkedHardcoreGameTests {
         try (var f = new ManhuntGameTests.Fixture(helper, true)) {
             var runner = f.player();
             f.player();
-            var messenger = messenger();
+            var messenger = liveMessenger();
             ManhuntService.start(f.server, runner);
             ManhuntService.afterDeath(runner, runner.damageSources().generic());
             report(messenger, runner);
@@ -191,14 +185,14 @@ public final class ManhuntLinkedHardcoreGameTests {
             ManhuntService.tick(f.server);
             helper.assertValueEqual(hunter.gameMode(), GameType.SURVIVAL,
                     "Post-callback vanilla hardcore spectator mode is repaired on the next tick");
-            helper.assertTrue(hunter.getInventory().contains(stack -> stack.is(Items.COMPASS)),
+            helper.assertTrue(hunter.getInventory().contains(TrackingCompass::isTracking),
                     "Respawning hunter receives its tracking compass");
         }
         helper.succeed();
     }
 
     @GameTest
-    public void queuedHunterRespawnSurvivesLocalHuntEnding(GameTestHelper helper) {
+    public void queuedHunterRespawnRespectsAbortAndTransfer(GameTestHelper helper) {
         for (String outcome : java.util.List.of("stopped", "runner_won")) {
             try (var f = new ManhuntGameTests.Fixture(helper, true)) {
                 var runner = f.player();
@@ -208,8 +202,8 @@ public final class ManhuntLinkedHardcoreGameTests {
                 hunter.setGameMode(GameType.SPECTATOR); // Vanilla hardcore applies this after the Fabric callback.
                 helper.assertTrue(ManhuntService.finish(f.server, outcome), "Hunt ends before the tick");
                 ManhuntService.tick(f.server);
-                helper.assertValueEqual(hunter.gameMode(), GameType.SURVIVAL,
-                        "Queued hunter returns to survival after " + outcome);
+                helper.assertValueEqual(hunter.gameMode(), outcome.equals("stopped") ? GameType.SURVIVAL : GameType.SPECTATOR,
+                        "Queued respawn must respect " + outcome);
             }
         }
         helper.succeed();
@@ -226,12 +220,18 @@ public final class ManhuntLinkedHardcoreGameTests {
             helper.assertValueEqual(f.deathFrames(), 0, "Hunter death emits no PLAYER_DIED frame");
             hunter = f.respawn(hunter);
             helper.assertTrue(hunter.isAlive() && !hunter.isSpectator(), "Hunter actually respawns into play");
-            helper.assertTrue(hunter.getInventory().contains(stack -> stack.is(Items.COMPASS)),
+            helper.assertTrue(hunter.getInventory().contains(TrackingCompass::isTracking),
                     "Real respawn restores a compass");
             runner.hurtServer(helper.getLevel(), runner.damageSources().generic(), Float.MAX_VALUE);
             helper.assertFalse(runner.isAlive(), "Runner actually dies in Minecraft");
             helper.assertTrue(f.state.linkedTransferPending() && hunter.isSpectator(), "Survivor waits for transfer");
-            helper.assertValueEqual(f.deathFrames(), 1, "Only the original runner death reaches the proxy channel");
+            // The selected companion sends prepared events from its registered end-tick callback.
+            net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.invoker().onEndTick(f.server);
+            var frames = f.deathReportFrames();
+            helper.assertValueEqual(frames.size(), 1, "Only the original runner death reaches the proxy channel");
+            byte[] expected = (byte[]) Class.forName("dev.linkedhardcore.fabric.net.Protocol")
+                    .getMethod("encodePlayerDied", UUID.class, String.class).invoke(null, runner.getUUID(), generation);
+            helper.assertTrue(java.util.Arrays.equals(expected, frames.getFirst()), "Exact runner death identity");
         }
         helper.succeed();
     }
@@ -280,13 +280,7 @@ public final class ManhuntLinkedHardcoreGameTests {
             var runner = f.player();
             ManhuntService.start(f.server, runner);
             ManhuntService.afterDeath(runner, runner.damageSources().generic());
-            var nativeFile = net.minecraft.world.level.dimension.DimensionType.getStorageFolder(
-                    net.minecraft.world.level.Level.OVERWORLD,
-                    f.server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT))
-                    .resolve("data/manhunt/state.dat");
-            var tag = net.minecraft.nbt.NbtIo.readCompressed(nativeFile, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
-            var loaded = ManhuntState.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE,
-                    tag.getCompoundOrEmpty("data")).getOrThrow();
+            var loaded = readState(f.server);
             helper.assertTrue(loaded.linkedTransferPending() && loaded.completedRun().isPresent(),
                     "Native disk save retains the source lock and the completed runner");
             f.state.restoreNetworkCheckpoint(loaded);
@@ -337,8 +331,22 @@ public final class ManhuntLinkedHardcoreGameTests {
             var player = f.player();
             helper.assertTrue(LinkedHardcoreCompat.allowDeathReport(player), "Ordinary death is permitted");
             helper.assertValueEqual(f.deathFrames(), 0, "The send body has not run");
+            helper.assertFalse(ManhuntService.start(f.server, player), "An idle death blocks starts before the proxy replies");
             helper.assertTrue(pending(messenger()).containsKey(player.getUUID()),
                     "Even outside a hunt, permission requires the durable death identity first");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void selectedIdleDeathIsCommittedAndSentOnTick(GameTestHelper helper) throws Exception {
+        try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+            var player = f.player();
+            ServerLivingEntityEvents.AFTER_DEATH.invoker().afterDeath(player, player.damageSources().generic());
+            helper.assertTrue(f.state.linkedTransferPending(), "Idle death closes the source");
+            helper.assertTrue(pending(messenger()).containsKey(player.getUUID()), "Idle death persisted before tick");
+            net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.invoker().onEndTick(f.server);
+            helper.assertValueEqual(f.deathFrames(), 1, "Idle death is sent once");
         }
         helper.succeed();
     }
@@ -347,7 +355,7 @@ public final class ManhuntLinkedHardcoreGameTests {
     public void idleDeathReportsRetainOrdinaryLinkedHardcoreBehavior(GameTestHelper helper) throws Exception {
         try (var f = new ManhuntGameTests.Fixture(helper, true)) {
             var player = f.player();
-            var messenger = messenger();
+            var messenger = liveMessenger();
             report(messenger, player);
             helper.assertTrue(pending(messenger).containsKey(player.getUUID()),
                     "Outside a hunt the companion retains its ordinary linked life pool");
@@ -363,8 +371,25 @@ public final class ManhuntLinkedHardcoreGameTests {
             helper.assertTrue(ManhuntService.stop(f.server), "Manual stop ends the hunt locally");
             helper.assertFalse(f.state.linkedTransferPending(), "Manual stop does not request a linked death transfer");
             helper.assertTrue(ManhuntService.start(f.server, runner), "Another local hunt can start after stop");
-            helper.assertTrue(ManhuntService.finish(f.server, "runner_won"), "Runner victory ends the hunt locally");
-            helper.assertFalse(f.state.linkedTransferPending(), "Victory does not fabricate a proxy death");
+            helper.assertTrue(ManhuntService.finish(f.server, "runner_won"), "Runner victory ends the hunt");
+            var saved = readState(f.server);
+            helper.assertTrue(saved.linkedTransferPending() && saved.linkedDeathGeneration().isPresent(),
+                    "Victory durably closes the source with generation proof");
+            f.state.restoreNetworkCheckpoint(saved);
+            LinkedHardcoreCompat.validateRecovery(f.server);
+            helper.assertFalse(ManhuntService.start(f.server, runner), "Victory cannot reopen the old world");
+            helper.assertFalse(LinkedHardcoreCompat.allowDeathReport(runner), "No death after victory");
+            helper.assertTrue(pending(messenger()).isEmpty(), "No fabricated death in the durable outbox");
+            var restarted = messenger();
+            invoke(restarted, "checkPendingAcks", MinecraftServer.class, f.server);
+            var frames = f.linkedFrames();
+            helper.assertValueEqual(frames.size(), 1, "Recovered victory produces just one event");
+            var frame = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(frames.getFirst()));
+            try {
+                helper.assertValueEqual(frame.readUnsignedByte(), (short) 0x0b, "Non-death victory frame");
+                helper.assertValueEqual(frame.readUUID(), runner.getUUID(), "Victory belongs to the runner");
+                helper.assertValueEqual(frame.readUtf(), saved.linkedDeathGeneration().orElseThrow(), "Correct generation");
+            } finally { frame.release(); }
         }
         helper.succeed();
     }
@@ -378,11 +403,123 @@ public final class ManhuntLinkedHardcoreGameTests {
     @GameTest public void lateHuntersAndReplacementCompasses(GameTestHelper helper) throws Exception {
         new ManhuntGameTests().replacementAndLateJoinUseStoredLocation(helper);
     }
-    @GameTest public void previousDragonCannotWinAgain(GameTestHelper helper) {
-        new ManhuntGameTests().dyingDragonCannotWinAnotherHunt(helper);
+    @GameTest
+    public void victoryWriteFailureKeepsHuntOpen(GameTestHelper helper) throws Exception {
+        try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+            var runner = f.player();
+            ManhuntService.start(f.server, runner);
+            var sender = liveMessenger();
+            var file = journal;
+            Files.createDirectory(file);
+            try {
+                ManhuntService.finish(f.server, "runner_won");
+                throw helper.assertionException("Victory accepted without durable completion");
+            } catch (IllegalStateException expected) {
+                helper.assertTrue(f.state.hunt().isPresent() && !f.state.linkedTransferPending(),
+                        "Failure cannot commit the victory latch");
+                helper.assertValueEqual(f.linkedFrames().size(), 0, "Failed write sends no event");
+            } finally { Files.delete(file); }
+            helper.assertTrue(pending(sender).isEmpty(), "No fallback death");
+            helper.assertTrue(ManhuntService.finish(f.server, "runner_won"), "Victory can retry after storage recovery");
+            invoke(messenger(), "checkPendingAcks", MinecraftServer.class, f.server);
+            var frames = f.linkedFrames();
+            helper.assertValueEqual(frames.size(), 1, "Exactly one recovered victory");
+            helper.assertTrue(frames.getFirst()[0] == 0x0b, "Retry preserves victory instead of death");
+        }
+        helper.succeed();
     }
+
+    @GameTest
+    public void linkedRotationPersistsAcrossAbortRestartAndNewWorld(GameTestHelper helper) throws Exception {
+        try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+            var first = f.player();
+            LinkedRotation.autoStart(f.server);
+            helper.assertTrue(f.state.hunt().isEmpty(), "One player must wait");
+            var second = f.player();
+            second.setGameMode(GameType.SPECTATOR);
+            LinkedRotation.autoStart(f.server);
+            helper.assertTrue(f.state.hunt().isEmpty(), "Spectators do not count");
+            second.setGameMode(GameType.SURVIVAL);
+            LinkedRotation.autoStart(f.server);
+            var hunt = f.state.hunt().orElseThrow();
+            helper.assertValueEqual(readState(f.server).hunt().orElseThrow(), hunt, "Start saved before autosave");
+            var history = LinkedRotation.directory(f.server.getServerDirectory().toAbsolutePath().normalize())
+                    .resolve("linked-runners.json");
+            String recorded = Files.readString(history);
+            f.state.restoreNetworkCheckpoint(readState(f.server));
+            ManhuntService.onServerStarted(f.server);
+            helper.assertValueEqual(Files.readString(history), recorded, "Restart does not count a second turn");
+            ManhuntService.stop(f.server);
+            f.state.restoreNetworkCheckpoint(readState(f.server));
+            LinkedRotation.autoStart(f.server);
+            helper.assertTrue(f.state.hunt().isEmpty() && !f.state.linkedTransferPending(),
+                    "Abort remains local and prevents automatic restart");
+            f.state.restoreNetworkCheckpoint(new ManhuntState());
+            LinkedRotation.autoStart(f.server);
+            var next = f.state.hunt().orElseThrow().runnerId();
+            helper.assertValueEqual(next, hunt.runnerId().equals(first.getUUID()) ? second.getUUID() : first.getUUID(),
+                    "Next world excludes the preceding runner");
+            var third = f.player();
+            f.state.restoreNetworkCheckpoint(new ManhuntState());
+            LinkedRotation.autoStart(f.server);
+            helper.assertTrue(f.state.isRunner(third), "Prefer the player with fewer turns");
+        }
+        helper.succeed();
+    }
+
     @GameTest public void dyingDragonAtStartRemainsExcludedAfterReload(GameTestHelper helper) {
         new ManhuntGameTests().dragonAlreadyDyingBeforeStartCannotWinHunt(helper);
+    }
+
+    private static ManhuntState readState(MinecraftServer server) throws Exception {
+        var nativeFile = net.minecraft.world.level.dimension.DimensionType.getStorageFolder(
+                net.minecraft.world.level.Level.OVERWORLD,
+                server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT))
+                .resolve("data/manhunt/state.dat");
+        var tag = net.minecraft.nbt.NbtIo.readCompressed(nativeFile, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+        return ManhuntState.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE,
+                tag.getCompoundOrEmpty("data")).getOrThrow();
+    }
+
+    // The companion retains the first terminal event even after ACK. Give each
+    // synchronous GameTest its own real sender and journal, including restart probes.
+    private static Path journal;
+    private static String generation;
+
+    private static java.lang.reflect.Field messengerField() throws ReflectiveOperationException {
+        var field = Class.forName("dev.linkedhardcore.fabric.LinkedHardcoreMod").getDeclaredField("messenger");
+        field.setAccessible(true);
+        return field;
+    }
+
+    private static Object liveMessenger() throws ReflectiveOperationException {
+        return messengerField().get(null);
+    }
+
+    static Object installGeneration(MinecraftServer server) {
+        try {
+            Object original = liveMessenger();
+            generation = UUID.randomUUID().toString();
+            journal = Files.createTempDirectory(server.getServerDirectory(), "linked-generation-").resolve("death-outbox.json");
+            var sender = messenger();
+            var countdownType = Class.forName("dev.linkedhardcore.fabric.death.TransferCountdown");
+            var notifier = Class.forName("dev.linkedhardcore.fabric.death.TransferReadyNotifier");
+            var config = config();
+            var countdown = countdownType.getConstructor(config.getClass(), notifier).newInstance(config, sender);
+            sender.getClass().getMethod("setTransferCountdown", countdownType).invoke(sender, countdown);
+            messengerField().set(null, sender);
+            return original;
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot isolate Linked Hardcore test generation", e);
+        }
+    }
+
+    static void restoreMessenger(Object original) {
+        try {
+            messengerField().set(null, original);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static Object config() throws Exception {
@@ -392,14 +529,12 @@ public final class ManhuntLinkedHardcoreGameTests {
 
     private static Object messenger() throws Exception {
         var config = Class.forName("dev.linkedhardcore.fabric.config.ModConfig").getMethod("load").invoke(null);
-        var writer = Class.forName("dev.linkedhardcore.fabric.status.StatusFileWriter")
-                .getConstructor(config.getClass()).newInstance(config);
-        java.util.function.Supplier<String> generation = () -> {
-            try { return (String) writer.getClass().getMethod("generationId").invoke(writer); }
-            catch (ReflectiveOperationException error) { throw new IllegalStateException(error); }
-        };
+        String id = generation;
+        java.util.function.Supplier<String> identity = () -> id;
+        java.util.function.LongSupplier clock = System::currentTimeMillis;
         return Class.forName("dev.linkedhardcore.fabric.net.ProxyMessenger")
-                .getConstructor(config.getClass(), java.util.function.Supplier.class).newInstance(config, generation);
+                .getConstructor(config.getClass(), java.util.function.Supplier.class,
+                        java.util.function.LongSupplier.class, Path.class).newInstance(config, identity, clock, journal);
     }
 
     private static void report(Object messenger, ServerPlayer player) throws Exception {
@@ -418,8 +553,8 @@ public final class ManhuntLinkedHardcoreGameTests {
         return result;
     }
 
-    static void clearOutbox(MinecraftServer server) throws Exception {
-        var messenger = messenger();
+    private static void acknowledgeDeaths(MinecraftServer server) throws Exception {
+        var messenger = liveMessenger();
         var inbound = messenger.getClass().getDeclaredMethod("handleInbound", MinecraftServer.class, byte[].class);
         inbound.setAccessible(true);
         for (var death : pending(messenger).values()) {
@@ -437,7 +572,7 @@ public final class ManhuntLinkedHardcoreGameTests {
         }
     }
 
-    private static Object countdown(AtomicInteger notified) throws Exception {
+    static Object countdown(AtomicInteger notified) throws Exception {
         var config = config();
         var notifierType = Class.forName("dev.linkedhardcore.fabric.death.TransferReadyNotifier");
         var notifier = Proxy.newProxyInstance(notifierType.getClassLoader(), new Class<?>[]{notifierType},
@@ -449,7 +584,7 @@ public final class ManhuntLinkedHardcoreGameTests {
                 .getConstructor(config.getClass(), notifierType).newInstance(config, notifier);
     }
 
-    private static void invoke(Object target, String method, Class<?> argumentType, Object argument) throws Exception {
+    static void invoke(Object target, String method, Class<?> argumentType, Object argument) throws Exception {
         target.getClass().getMethod(method, argumentType).invoke(target, argument);
     }
 }

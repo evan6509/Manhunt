@@ -12,7 +12,7 @@ from server_asset import FILENAME, server_assets
 
 
 class ServerAssetTests(unittest.TestCase):
-    @patch.dict(os.environ, INCLUDE_SERVER_PLUGIN="true")
+    @patch.dict(os.environ, INCLUDE_SERVER_PLUGIN="true", MANHUNT_VERSION="1.0.1")
     def test_combined_release_requires_the_correct_plugin(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / FILENAME
@@ -20,11 +20,13 @@ class ServerAssetTests(unittest.TestCase):
                 server_assets(folder)
             for name, has_main in [("Other", True), ("Manhunt", False), ("Manhunt", True)]:
                 with ZipFile(path, "w") as jar:
-                    jar.writestr("plugin.yml", f"name: {name}\nmain: example.Plugin\n")
+                    jar.writestr("plugin.yml", f"name: {name}\nmain: example.Plugin\nversion: '1.0.1'\n")
                     if has_main:
                         jar.writestr("example/Plugin.class", b"fixture")
                 if name == "Manhunt" and has_main:
                     self.assertEqual(server_assets(folder), [path])
+                    with patch.dict(os.environ, MANHUNT_VERSION="1.0.2"), self.assertRaises(ValueError):
+                        server_assets(folder)
                 else:
                     with self.assertRaises(ValueError):
                         server_assets(folder)

@@ -46,6 +46,8 @@ def verify(directory, version=None, companion_jars=(), minecraft="26.2"):
                     "com/evanchubbuck/manhunt/ManhuntState$Hunt.class",
                     "com/evanchubbuck/manhunt/ManhuntService.class",
                     "com/evanchubbuck/manhunt/TrackingCompass.class",
+                    "com/evanchubbuck/manhunt/LinkedRotation.class",
+                    "com/evanchubbuck/manhunt/network/RunnerSelection.class",
                     "com/evanchubbuck/manhunt/network/NetworkFiles.class",
                     "manhunt.mixins.json",
                     "com/evanchubbuck/manhunt/LinkedHardcoreCompat.class",

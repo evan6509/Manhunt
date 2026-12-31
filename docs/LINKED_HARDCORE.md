@@ -1,13 +1,47 @@
-# Linked Hardcore death delivery
+# Linked Hardcore run completion
 
-Manhunt requires the Linked Hardcore durable death-outbox API when that optional
+Manhunt requires the Linked Hardcore durable death and victory APIs when that optional
 companion is installed. Standalone mode still has no companion dependency and
 keeps the network bridge disabled by default. The companion protocol is defined
-in Linked Hardcore's `docs/PROTOCOL.md` (contract version 3; scoped v2 wire bytes
-are unchanged). Update both mods on every backend and the Linked Hardcore proxy
-together. Do not run Manhunt's separate world controller alongside it.
+in Linked Hardcore's `docs/PROTOCOL.md`. Protocol 4 adds the dragon victory
+report (0x0b) and acknowledgement (0x0c). Update both mods on every backend
+and the Linked Hardcore proxy together. Do not run Manhunt's separate world controller alongside it.
 
-## Ordering and recovery
+## Selection
+
+Linked Hardcore assigns the active modifier per generation. Manhunt queries
+`LinkedHardcoreMod.isModifierActive("manhunt")` at runtime. The API is available
+during server startup and a standby assignment may change before login.
+When the assignment becomes Manhunt, the first join or tick initializes it.
+Only an active Manhunt uses the death and transfer mixins or restores a hunt.
+An older companion without a selector is supported only when no other known
+modifier is installed and it provides the death and victory APIs. Without
+Linked Hardcore, ordinary standalone and Manhunt network behavior is unchanged.
+
+## Runner wins and manual aborts
+
+A credited dragon defeat calls `prepareRunCompletion(runnerUuid, "dragon_victory")`
+before committing the source latch. Linked Hardcore persists the first terminal event in
+`config/linkedhardcore/death-outbox.json` and owns retries, acknowledgement,
+transfer and reset. The existing `linked_death_generation` save field records
+the source generation for both terminal outcomes. A missing or mismatched
+generation blocks recovery. Victory never calls the death sender.
+Current companions import matching legacy `run-completion.json` records on
+startup. Preserve both journals during an upgrade. An acknowledgement closes
+the pending delivery and leaves the terminal identity in the journal.
+
+Manhunt immediately saves linked starts and local stops. A saved `stopped`
+completion suppresses automatic starts until an explicit start or world
+replacement. A manual stop leaves the Linked Hardcore timer running.
+Runner history lives outside the world. A start first saves a pending run
+in native world data. Replacing the shared history commits that run by world
+and run UUID before activation and compass delivery. Recovery activates only
+a matching intent. Replaying an older start leaves newer selections intact.
+A busy history lock defers auto-start or recovery to a later tick. Operators
+can retry a rejected manual start after restoring access to the history file.
+Preserve the shared history directory across resets.
+
+## Death ordering and recovery
 
 1. Either death listener may run first. Before changing the hunt, Manhunt calls
    `LinkedHardcoreMod.preparePlayerDeath(runnerUuid)`.
@@ -15,10 +49,12 @@ together. Do not run Manhunt's separate world controller alongside it.
    `config/linkedhardcore/death-outbox.json`, outside resettable worlds. Repeated
    preparation of that identity returns the same event. It sends nothing yet.
 3. Manhunt saves the completion, transfer latch, and `linked_death_generation`
-   with the world. The companion's send hook may then return permission; its
-   normal sender prepares the same event idempotently and sends `WORLD_PLAYER_DIED`.
-4. On backend restart, the companion reloads the journal and sends exactly that
-   frame over a current connection. Without a carrier it waits without clearing
+   with the world. While Manhunt is selected, current companions delegate
+   eligibility to Manhunt and send the prepared event on the server tick.
+   Manhunt also prepares idle deaths before locking new starts. Companions
+   calling the immediate death sender still pass through the eligibility hook.
+4. On backend restart, the companion reloads the journal and sends the same
+   `WORLD_PLAYER_DIED` frame over a current connection. Without a carrier it waits without clearing
    or postponing retry eligibility. A different player can carry the runner's report.
 5. The proxy journals the ended source generations, pending handoff, and absolute
    accepted death count before ACK. Its existing replay restores that record;
@@ -32,7 +68,7 @@ The event identity intentionally uses the existing world-scoped protocol: one
 world generation has one accepted linked-run termination. It does not represent
 multiple independent deaths for the same player/world. Outside a hunt, ordinary
 Linked Hardcore deaths use this same durable path. Hunter suppression, source
-spectator locks, local manual stop/dragon wins, and standalone behavior remain.
+spectator locks, local manual stops, and standalone behavior remain.
 
 ## Failure model and upgrades
 
@@ -58,5 +94,5 @@ work on old versions before upgrading. If an old latch already exists, preserve
 all world/outbox/proxy lifecycle/counter files and reconcile them explicitly; never
 clear the latch, fabricate delivery proof, or reset a world to bypass the gate.
 Standalone saves and linked sources closed by another backend's transfer remain
-readable. New protocol-v3 proxies reject unscoped v1 death reports without ACK,
+readable. Protocol 4 proxies reject unscoped v1 death reports without ACK,
 count, transfer, or reset; world-scoped v2 layouts remain readable.

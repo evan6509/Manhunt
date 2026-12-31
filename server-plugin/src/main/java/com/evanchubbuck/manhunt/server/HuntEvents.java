@@ -33,7 +33,11 @@ final class HuntEvents implements Listener, TabExecutor {
 
     @EventHandler
     public void loaded(WorldLoadEvent event) {
-        tasks.global(service::reconcileRules);
+        var world = event.getWorld();
+        tasks.global(() -> {
+            service.recoverWorld(world);
+            service.reconcileRules();
+        });
     }
 
     @EventHandler
@@ -88,6 +92,26 @@ final class HuntEvents implements Listener, TabExecutor {
         if (active == null) return;
         var killer = dragon.getKiller();
         if (killer != null && active.runner().equals(killer.getUniqueId())) service.victory(active);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void prepare(org.bukkit.event.inventory.PrepareItemCraftEvent event) {
+        var grid = event.getInventory();
+        if (java.util.Arrays.stream(grid.getMatrix()).anyMatch(service::marked)) grid.setResult(null);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void automate(org.bukkit.event.block.CrafterCraftEvent event) {
+        if (event.getBlock().getState() instanceof org.bukkit.block.Crafter crafter
+                && java.util.Arrays.stream(crafter.getInventory().getContents()).anyMatch(service::marked)) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void trade(org.bukkit.event.inventory.InventoryClickEvent event) {
+        if (event.getRawSlot() == 2 && event.getInventory() instanceof org.bukkit.inventory.MerchantInventory trade
+                && (service.marked(trade.getItem(0)) || service.marked(trade.getItem(1)))) event.setCancelled(true);
     }
 
     private static String permission(String action) {

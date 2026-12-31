@@ -105,9 +105,33 @@ def require_schema(value: dict) -> None:
         raise UnsafeReset("unsupported mailbox schema")
 
 
+def codec_uuid(words: object) -> str:
+    if (not isinstance(words, list) or len(words) != 4
+            or any(type(w) is not int or not -(2**31) <= w < 2**31 for w in words)):
+        raise UnsafeReset("expected four signed UUID words")
+    return str(uuid.UUID(bytes=b"".join(w.to_bytes(4, "big", signed=True) for w in words)))
+
+
+def validate_checkpoint(world: Path, status: dict) -> None:
+    checkpoint = read_json(safe_child(world, "manhunt-network.json"))
+    if checkpoint is None:
+        raise UnsafeReset("missing world checkpoint")
+    require_schema(checkpoint)
+    state = checkpoint.get("state")
+    if (not isinstance(state, dict) or "hunt" in state or "pending_linked_start" in state
+            or state.get("linked_transfer_pending", False) is not False):
+        raise UnsafeReset("world is not terminal")
+    run = state.get("completed_run")
+    if (not isinstance(run, dict) or codec_uuid(state.get("world_id")) != status["worldId"]
+            or codec_uuid(run.get("run_id")) != status["runId"]
+            or codec_uuid(run.get("runner_id")) != status["runnerId"]
+            or run.get("runner_name") != status["runnerName"] or run.get("outcome") != status["outcome"]):
+        raise UnsafeReset("world checkpoint does not match reset acknowledgement")
+
+
 class ResetController:
     def __init__(self, shared_dir: Path, server_id: str, clock=time.time):
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", server_id) or server_id == "try":
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", server_id) or server_id == "try":
             raise UnsafeReset("invalid SERVER_ID")
         self.server_id = server_id
         self.clock = clock
@@ -197,6 +221,7 @@ class ResetController:
         if world.exists():
             if not world.is_dir():
                 raise UnsafeReset("world is not a directory")
+            validate_checkpoint(world, status)
             world.rename(archive)
             fsync_directory(archive_dir)
             fsync_directory(self.data_dir)
@@ -232,6 +257,10 @@ class ResetController:
                        "request": request, "acknowledgement": status}
         atomic_write(self.journal_file, transaction)
         return self.finish(transaction, process_alive=False)
+
+
+BACKEND_PROPERTIES = {"online-mode": "false", "server-port": "25565", "pause-when-empty-seconds": "0",
+                      "server-ip": "", "level-name": "world", "enforce-secure-profile": "false"}
 
 
 def update_properties(data_dir: Path, updates: dict[str, str]) -> None:
@@ -339,9 +368,7 @@ def run_server(shared_dir: Path, secret: str, memory: str) -> int:
         fsync_directory(controller.network_dir)
         copy_install(Path("/opt/manhunt/server"), controller.data_dir)
         safe_child(controller.data_dir, "eula.txt").write_text("eula=true\n", encoding="utf-8")
-        update_properties(controller.data_dir, {"online-mode": "false", "server-port": "25565",
-                                               "server-ip": "", "level-name": "world",
-                                               "enforce-secure-profile": "false"})
+        update_properties(controller.data_dir, BACKEND_PROPERTIES)
         config_dir = safe_child(controller.data_dir, "config", "manhunt")
         config_dir.mkdir(parents=True, exist_ok=True)
         config_file = safe_child(config_dir, "network.json")

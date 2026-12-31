@@ -69,15 +69,17 @@ class VersionTests(unittest.TestCase):
 
 
 class JarTests(unittest.TestCase):
-    def fixture(self, folder, embedded="1.0.1+mc26.2", include_tests=False):
+    def fixture(self, folder, embedded="1.0.1+mc26.2", include_tests=False, omit=None):
         jar = Path(folder) / "manhunt-1.0.1+mc26.2.jar"
         metadata = dict(id="manhunt", version=embedded, depends={"minecraft": "26.2", "java": ">=25", "fabric-api": ">=0.154.2", "fabricloader": ">=0.19.3"},
                         mixins=["manhunt.mixins.json"])
         with ZipFile(jar, "w") as archive:
             archive.writestr("fabric.mod.json", json.dumps(metadata))
             for name in ["ManhuntMod", "MinecraftCompat", "ManhuntCommands", "ManhuntState", "ManhuntState$Hunt",
-                         "ManhuntService", "TrackingCompass", "LinkedHardcoreCompat", "ManhuntMixinPlugin",
+                         "ManhuntService", "LinkedRotation", "network/RunnerSelection", "TrackingCompass", "LinkedHardcoreCompat", "ManhuntMixinPlugin",
                          "mixin/LinkedHardcoreDeathMixin", "mixin/LinkedHardcoreTransferMixin"]:
+                if name == omit:
+                    continue
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
             archive.writestr("LICENSE", "MIT License test fixture")
             archive.writestr("manhunt.mixins.json", json.dumps(dict(
@@ -87,6 +89,13 @@ class JarTests(unittest.TestCase):
             if include_tests:
                 archive.writestr("com/evanchubbuck/manhunt/ManhuntGameTests.class", b"test fixture")
         return jar
+
+    def test_missing_rotation_classes(self):
+        for name in ("LinkedRotation", "network/RunnerSelection"):
+            with tempfile.TemporaryDirectory() as folder:
+                self.fixture(folder, omit=name)
+                with self.assertRaisesRegex(ValueError, name):
+                    verify(folder, "1.0.1")
 
     def test_installable_jar_and_sources_exclusion(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -131,20 +140,28 @@ class JarTests(unittest.TestCase):
 
 
 class VelocityJarTests(unittest.TestCase):
-    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing_shared=False):
+    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing_shared=False, omit=None):
         jar = Path(folder) / "manhunt-velocity-1.0.1+mc26.2.jar"
         metadata = dict(id="manhunt", version=embedded,
                         main=main or "com.evanchubbuck.manhunt.velocity.ManhuntVelocityPlugin")
         with ZipFile(jar, "w") as archive:
             archive.writestr("velocity-plugin.json", json.dumps(metadata))
             archive.writestr("LICENSE", "MIT License test fixture")
-            for name in ["velocity/ManhuntVelocityPlugin", "network/NetworkFiles"]:
+            for name in ["velocity/ManhuntVelocityPlugin", "network/RunnerSelection", "network/NetworkFiles"]:
                 if missing_shared and name == "network/NetworkFiles":
+                    continue
+                if name == omit:
                     continue
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
             if extra:
                 archive.writestr(*extra)
         return jar
+
+    def test_missing_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.fixture(folder, omit="network/RunnerSelection")
+            with self.assertRaisesRegex(ValueError, "RunnerSelection"):
+                verify_plugin(folder, "1.0.1")
 
     def test_velocity_metadata_and_shared_class(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -196,6 +213,15 @@ class DeploymentArchiveTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("EULA=false\n" if name == ".env.example" else "deployment source fixture\n")
         return root
+
+    def test_rotation_sources_are_required(self):
+        for name in ("src/main/java/com/evanchubbuck/manhunt/LinkedRotation.java",
+                     "shared/src/main/java/com/evanchubbuck/manhunt/network/RunnerSelection.java"):
+            with tempfile.TemporaryDirectory() as folder:
+                root = self.fixture(folder)
+                (root / name).unlink()
+                with self.assertRaisesRegex(ValueError, "Missing Docker deployment sources"):
+                    create_archive(root, root / "deployment.zip", "1.0.1")
 
     def test_version_and_executable_permissions_without_runtime_data(self):
         with tempfile.TemporaryDirectory() as folder:

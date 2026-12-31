@@ -24,6 +24,10 @@ final class HuntService {
     private long boundary;
     private volatile UUID starting;
     private boolean dirty;
+    private final java.util.Set<UUID> durableRules = new java.util.HashSet<>();
+    private final org.bukkit.NamespacedKey restoration;
+    private String pendingMessage;
+    private static final String PENDING = "Hunt ended locally. Completion save pending. Check storage before restarting.";
 
     HuntService(Tasks tasks, HuntStore store, GameRule<Boolean> locator) throws IOException {
         this.tasks = tasks;
@@ -33,7 +37,10 @@ final class HuntService {
         var state = store.load();
         hunt = state.hunt();
         previous = new HashMap<>(state.previous());
+        durableRules.addAll(previous.keySet());
+        restoration = new org.bukkit.NamespacedKey(tasks.plugin, "locator_original");
         compasses = new Compasses(tasks, this::current);
+        for (World world : server.getWorlds()) recoverWorld(world);
     }
 
     Hunt current() {
@@ -41,6 +48,7 @@ final class HuntService {
     }
 
     String status() {
+        if (pendingMessage != null) return PENDING;
         if (hunt == null) return "No manhunt is running. Use /manhunt start <player>.";
         int seconds = (remaining + 19) / 20;
         return "Runner: " + hunt.name() + (server.getPlayer(hunt.runner()) == null
@@ -49,6 +57,10 @@ final class HuntService {
     }
 
     void start(String name, Consumer<String> reply) {
+        if (pendingMessage != null) {
+            reply.accept(PENDING);
+            return;
+        }
         if (hunt != null || starting != null) {
             reply.accept("A manhunt is already running or starting. Use /manhunt stop first.");
             return;
@@ -106,10 +118,10 @@ final class HuntService {
             starting = null;
             reply.accept("Cancelled pending hunt.");
         } else if (hunt == null) {
-            reply.accept("No manhunt is running.");
+            reply.accept(pendingMessage == null ? "No manhunt is running." : PENDING);
         } else {
             finish(hunt, "Manhunt stopped.");
-            reply.accept("Manhunt stopped.");
+            reply.accept(pendingMessage == null ? "Manhunt stopped." : PENDING);
         }
     }
 
@@ -137,19 +149,41 @@ final class HuntService {
         hunt = null;
         remaining = Hunt.INTERVAL;
         // Write the pending restorations first. Unloaded worlds keep theirs until they return.
+        try {
+            store.markFinished(expected.run());
+        } catch (IOException failure) {
+            tasks.plugin.getLogger().log(Level.SEVERE, "Could not journal completion", failure);
+        }
         dirty = !save(null);
+        if (dirty) {
+            pendingMessage = message;
+            announce(PENDING);
+            return;
+        }
         reconcileRules();
         announce(message);
     }
 
+    void shutdown() {
+        if (dirty && !save(hunt)) tasks.plugin.getLogger().severe("Manhunt state still unsaved at shutdown!");
+    }
+
     void tick() {
-        if (dirty && remaining % 20 == 0) dirty = !save(hunt);
+        if (dirty && remaining % 20 == 0) {
+            dirty = !save(hunt);
+            if (!dirty && pendingMessage != null) {
+                String message = pendingMessage;
+                pendingMessage = null;
+                announce(message);
+            }
+        }
         reconcileRules();
+        Hunt beforeSample = hunt;
         if (--remaining == 0) {
             remaining = Hunt.INTERVAL;
             if (hunt != null) sample(hunt, ++boundary);
         }
-        if (remaining % 20 == 0) refreshAll();
+        if (remaining % 20 == 0 && beforeSample == hunt) refreshAll();
     }
 
     private void sample(Hunt expected, long sequence) {
@@ -183,19 +217,32 @@ final class HuntService {
         return changed;
     }
 
+    void recoverWorld(World world) {
+        var data = world.getPersistentDataContainer();
+        if (data == null) return;
+        var value = data.get(restoration, org.bukkit.persistence.PersistentDataType.BYTE);
+        if (value != null && previous.putIfAbsent(world.getUID(), value != 0) == null) dirty = !save(hunt);
+    }
+
     void reconcileRules() {
-        if (hunt == null && previous.isEmpty()) return;
+        if (pendingMessage != null || (hunt == null && previous.isEmpty())) return;
         // Never disable a newly loaded world's rule before persisting its original value.
         if (hunt != null && captureRules()) dirty = !save(hunt);
-        if (dirty && hunt != null) return;
         boolean restored = false;
         for (World world : server.getWorlds()) {
             Boolean original = previous.get(world.getUID());
-            if (original == null) continue;
+            if (original == null || (hunt != null && !durableRules.contains(world.getUID()))) continue;
+            // The original travels with the world's persisted disabled rule. A crash
+            // before the restoration saves leaves this marker in the old world data.
+            var data = world.getPersistentDataContainer();
+            if (hunt != null && data != null && !data.has(restoration, org.bukkit.persistence.PersistentDataType.BYTE)) {
+                data.set(restoration, org.bukkit.persistence.PersistentDataType.BYTE, (byte) (original ? 1 : 0));
+            }
             Boolean desired = hunt == null && original;
             if (!desired.equals(world.getGameRuleValue(locator))
                     && !world.setGameRule(locator, desired)) continue;
             if (hunt == null) {
+                if (data != null) data.remove(restoration);
                 previous.remove(world.getUID());
                 restored = true;
             }
@@ -206,6 +253,8 @@ final class HuntService {
     private boolean save(Hunt value) {
         try {
             store.save(value, previous);
+            durableRules.clear();
+            durableRules.addAll(previous.keySet());
             return true;
         } catch (IOException failure) {
             tasks.plugin.getLogger().log(Level.SEVERE, "Could not persist Manhunt state", failure);
@@ -244,6 +293,8 @@ final class HuntService {
     void changedWorld(Player player) {
         compasses.refresh(player, false);
     }
+
+    boolean marked(org.bukkit.inventory.ItemStack stack) { return compasses.marked(stack); }
 
     void compass(Player player) {
         Hunt active = hunt;

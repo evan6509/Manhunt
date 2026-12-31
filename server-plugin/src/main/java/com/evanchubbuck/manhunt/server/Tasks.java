@@ -43,6 +43,8 @@ class Tasks {
         plugin.getServer().getScheduler().runTask(plugin, () -> player(player, task, () -> {}));
     }
 
+    boolean ownsItem(org.bukkit.entity.Item item) { return true; }
+
     void container(Player viewer, Inventory inventory, Runnable task) {
         task.run();
     }

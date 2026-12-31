@@ -86,16 +86,11 @@ class CompassTest {
         when(ender.getItem(0)).thenReturn(compass);
         when(chest.getItem(0)).thenReturn(compass);
         when(player.getUniqueId()).thenReturn(hunt.runner());
-        var factory = mock(ItemFactory.class);
-        var common = mock(ItemMeta.class);
-        var clean = mock(CompassMeta.class);
-        when(server.getItemFactory()).thenReturn(factory);
-        when(factory.asMetaFor(meta, Material.STONE)).thenReturn(common);
-        when(factory.asMetaFor(common, Material.COMPASS)).thenReturn(clean);
         compasses.refresh(player, true);
         verify(chest, never()).getItem(0);
-        verify(data, times(2)).remove(key);
-        verify(compass, times(2)).setItemMeta(clean);
+        verify(compass, times(2)).setAmount(0);
+        verify(inventory).setItem(1, null);
+        verify(ender).setItem(0, null);
         verify(inventory, never()).firstEmpty();
     }
 
@@ -113,6 +108,12 @@ class CompassTest {
             when(stack.getItemMeta()).thenReturn(meta, original);
             when(stack.setItemMeta(meta)).thenReturn(true);
         })) {
+            compasses.refresh(player, true);
+            var owner = player.getUniqueId();
+            when(drop.getOwner()).thenReturn(owner);
+            var outstanding = tracker();
+            when(drop.getItemStack()).thenReturn(outstanding);
+            when(player.getNearbyEntities(3, 3, 3)).thenReturn(List.of(drop));
             compasses.refresh(player, true);
             assertEquals(1, created.constructed().size());
             verify(data).set(key, PersistentDataType.BYTE, (byte) 1);

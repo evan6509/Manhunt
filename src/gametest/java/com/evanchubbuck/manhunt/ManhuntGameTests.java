@@ -166,8 +166,9 @@ public final class ManhuntGameTests {
             hunter.containerMenu.setCarried(tracker.copy());
             f.command(runner, "manhunt stop", true);
             helper.assertTrue(f.state.hunt().isEmpty(), "Stop ends hunt");
+            helper.assertTrue(tracker.isEmpty(), "Issued tracker cannot become a resource");
             helper.assertTrue(!TrackingCompass.isTracking(tracker), "Tracking marker retired");
-            helper.assertTrue(tracker.get(DataComponents.LODESTONE_TRACKER) == null, "Needle returns to ordinary behavior");
+            helper.assertTrue(tracker.get(DataComponents.LODESTONE_TRACKER) == null, "Retired item has no target");
             helper.assertTrue(!TrackingCompass.isTracking(hunter.getEnderChestInventory().getItem(0)), "Ender chest retired");
             helper.assertTrue(!TrackingCompass.isTracking(hunter.containerMenu.getCarried()), "Cursor compass retired");
             helper.assertTrue(ordinary.get(DataComponents.CUSTOM_DATA) == null && ordinary.get(DataComponents.CUSTOM_NAME) == null,
@@ -345,6 +346,7 @@ public final class ManhuntGameTests {
             hunter.getInventory().clearContent();
             for (int slot = 0; slot < 36; slot++) hunter.getInventory().setItem(slot, new ItemStack(Items.STONE, 64));
             f.command(hunter, "manhunt compass", false);
+            f.command(hunter, "manhunt compass", false);
             for (int slot = 0; slot < 36; slot++) {
                 helper.assertTrue(hunter.getInventory().getItem(slot).is(Items.STONE)
                         && hunter.getInventory().getItem(slot).getCount() == 64, "Inventory slot " + slot + " preserved");
@@ -386,6 +388,7 @@ public final class ManhuntGameTests {
         final List<ServerPlayer> players = new ArrayList<>();
         final List<EmbeddedChannel> channels = new ArrayList<>();
         final boolean realPlayers;
+        final Object originalMessenger;
 
         Fixture(GameTestHelper helper) {
             this(helper, false);
@@ -399,6 +402,8 @@ public final class ManhuntGameTests {
             originalState = ManhuntState.CODEC.parse(JsonOps.INSTANCE,
                     ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()).getOrThrow();
             originalNetwork = ManhuntNetwork.config(server);
+            originalMessenger = LinkedHardcoreCompat.installed() && LinkedHardcoreCompat.active()
+                    ? ManhuntLinkedHardcoreGameTests.installGeneration(server) : null;
             try {
                 Path checkpoint = ManhuntNetwork.checkpointFile(server);
                 originalNetworkCheckpoint = Files.exists(checkpoint) ? Files.readAllBytes(checkpoint) : null;
@@ -440,6 +445,10 @@ public final class ManhuntGameTests {
         }
 
         List<byte[]> deathReportFrames() throws ReflectiveOperationException {
+            return linkedFrames().stream().filter(frame -> frame[0] == 1 || frame[0] == 9).toList();
+        }
+
+        List<byte[]> linkedFrames() throws ReflectiveOperationException {
             List<byte[]> frames = new ArrayList<>();
             for (var channel : channels) {
                 Object packet;
@@ -447,7 +456,7 @@ public final class ManhuntGameTests {
                     if (packet instanceof ClientboundCustomPayloadPacket custom
                             && custom.payload().type().id().toString().equals("linkedhardcore:main")) {
                         byte[] frame = (byte[]) custom.payload().getClass().getMethod("data").invoke(custom.payload());
-                        if (frame.length > 0 && (frame[0] == 1 || frame[0] == 9)) frames.add(frame);
+                        if (frame.length > 0) frames.add(frame);
                     }
                 }
             }
@@ -471,21 +480,19 @@ public final class ManhuntGameTests {
 
         @Override
         public void close() {
-            if (LinkedHardcoreCompat.installed()) {
-                try { ManhuntLinkedHardcoreGameTests.clearOutbox(server); }
-                catch (Exception error) { throw new IllegalStateException("Could not clean disposable outbox fixture", error); }
-            }
+            if (originalMessenger != null) ManhuntLinkedHardcoreGameTests.restoreMessenger(originalMessenger);
             ManhuntService.stop(server);
             state.stop(server);
             state.restoreNetworkCheckpoint(originalState);
             LinkedHardcoreCompat.onServerStopped(server);
-            ManhuntNetwork.configure(server, originalNetwork);
+            ManhuntNetwork.onServerStopped(server);
             try {
                 if (originalNetworkCheckpoint == null) Files.deleteIfExists(ManhuntNetwork.checkpointFile(server));
                 else Files.write(ManhuntNetwork.checkpointFile(server), originalNetworkCheckpoint);
             } catch (IOException error) {
                 throw new IllegalStateException(error);
             }
+            ManhuntNetwork.configure(server, originalNetwork);
             server.getGameRules().set(GameRules.LOCATOR_BAR, originalLocatorBar, server);
             for (var player : players) {
                 if (server.getPlayerList().getPlayer(player.getUUID()) != null) server.getPlayerList().remove(player);
@@ -526,6 +533,32 @@ public final class ManhuntGameTests {
             helper.assertTrue(ManhuntService.runnerDefeatedDragon(f.server, dragon), "Dying dragon with runner credit ends the hunt");
             helper.assertTrue(f.state.hunt().isEmpty(), "Victory clears the active hunt");
             dragon.discard();
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void unloadedDragonCannotCarryCreditAcrossHunts(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            var dragon = new EnderDragon(EntityTypes.ENDER_DRAGON, helper.getLevel());
+            try {
+                ManhuntService.start(f.server, runner);
+                ManhuntService.loaded(dragon);
+                dragon.setLastHurtByPlayer(runner, 100);
+                dragon.getPhaseManager().setPhase(EnderDragonPhase.DYING);
+                ManhuntService.unloaded(dragon, f.server);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isPresent(), "Unloaded dragons are not polled");
+                ManhuntService.stop(f.server);
+                ManhuntService.start(f.server, runner);
+                ManhuntService.loaded(dragon);
+                ManhuntService.tick(f.server);
+                helper.assertTrue(f.state.hunt().isPresent(), "Old flight cannot win after reload");
+            } finally {
+                ManhuntService.unloaded(dragon, f.server);
+                dragon.discard();
+            }
         }
         helper.succeed();
     }
@@ -614,6 +647,10 @@ public final class ManhuntGameTests {
             var loaded = ManhuntState.CODEC.parse(JsonOps.INSTANCE, encoded).getOrThrow();
             helper.assertValueEqual(loaded.worldId(), worldId, "World generation survives save/load");
             helper.assertValueEqual(loaded.completedRun(), f.state.completedRun(), "Completion survives save/load");
+            var stateJson = encoded.getAsJsonObject();
+            helper.assertValueEqual(stateJson.getAsJsonArray("world_id").size(), 4, "Docker world UUID words");
+            helper.assertValueEqual(stateJson.getAsJsonObject("completed_run").getAsJsonArray("run_id").size(), 4,
+                    "Docker run UUID words");
             UUID boot = completed.bootId();
             ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
             var resumed = NetworkFiles.readStatus(directory.resolve("status.json")).orElseThrow();
@@ -626,10 +663,12 @@ public final class ManhuntGameTests {
 
     @GameTest
     public void automaticStartRequiresMatchingReservationAndOnlineRunner(GameTestHelper helper) throws Exception {
-        try (var f = new Fixture(helper)) {
+        // Vanilla's GameTest mock overrides spectator checks. Exercise a real ServerPlayer with an embedded connection.
+        try (var f = new Fixture(helper, true)) {
             var runner = f.player();
             var directory = enableNetwork(f);
             UUID runId = UUID.randomUUID();
+            var initialMode = runner.gameMode();
             var reservation = new NetworkFiles.Reservation(NetworkFiles.SCHEMA, f.state.worldId(), runId);
             NetworkFiles.writeAtomic(directory.resolve("reservation.json"), reservation);
             helper.assertFalse(ManhuntService.start(f.server, runner), "A reserved destination rejects manual starts");
@@ -641,9 +680,13 @@ public final class ManhuntGameTests {
                     NetworkFiles.SCHEMA, f.state.worldId(), runId, runner.getUUID()));
             ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
             helper.assertTrue(f.state.hunt().isEmpty(), "Automatic start waits for at least two players");
+            helper.assertTrue(runner.isSpectator(), "Lone arrivals cannot play before the reserved run");
+            ManhuntNetwork.onPlayerReady(f.server);
+            helper.assertTrue(runner.isSpectator(), "Reconnect stays held");
             f.player();
             ManhuntNetwork.configure(f.server, ManhuntNetwork.config(f.server));
             helper.assertTrue(f.state.isRunner(runner), "Matching automatic request chooses the selected online runner");
+            helper.assertValueEqual(runner.gameMode(), initialMode, "Committed run restores the original game mode");
             helper.assertValueEqual(f.state.hunt().orElseThrow().runId(), runId, "Start acknowledges the coordinator's exact run ID");
         }
         helper.succeed();
@@ -864,6 +907,196 @@ public final class ManhuntGameTests {
             enableNetwork(f);
             Files.writeString(ManhuntNetwork.checkpointFile(f.server), "{broken");
             expectCheckpointFailure(f);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void slowHeartbeatCoalescesAndCannotOverwriteCompletion(GameTestHelper helper) throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var writes = new ArrayList<Integer>();
+        try (var writer = new ManhuntNetwork.OrderedWriter<Integer>(value -> {
+            if (value == 1) {
+                entered.countDown();
+                try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+            }
+            writes.add(value);
+            return value != 4;
+        })) {
+            writer.submit(1);
+            helper.assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), "Writer started");
+            writer.submit(2);
+            writer.submit(3);
+            release.countDown();
+            helper.assertFalse(writer.commit(4), "Transition observes write failure");
+            helper.assertTrue(writer.commit(5), "Transition can retry");
+            writer.submit(6);
+        }
+        helper.assertTrue(writes.equals(List.of(1, 3, 4, 5, 6)) || writes.equals(List.of(1, 4, 5, 6)),
+                "Stale work omitted and shutdown drains the final heartbeat");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void newerNativeSampleSurvivesFailedCheckpoint(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            var config = ManhuntNetwork.config(f.server);
+            ManhuntService.start(f.server, runner);
+            Path file = ManhuntNetwork.checkpointFile(f.server);
+            byte[] old = Files.readAllBytes(file);
+            Files.delete(file);
+            Files.createDirectory(file);
+            runner.snapTo(123, 77, 91);
+            for (int i = 0; i < 1200; i++) f.state.tick(runner);
+            ManhuntNetwork.sampled(f.server);
+            ManhuntNetwork.onServerStopped(f.server);
+            Files.delete(file);
+            Files.write(file, old);
+            var encoded = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow();
+            f.state.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, encoded).getOrThrow());
+            ManhuntNetwork.configure(f.server, config);
+            helper.assertValueEqual(f.state.hunt().orElseThrow().lastKnown().pos(), new BlockPos(123, 77, 91),
+                    "An older checkpoint cannot roll back the same run");
+            helper.assertTrue(Files.readString(file).contains("sample_revision"), "Restart repairs the checkpoint");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void explicitIdleStateCannotBeOverwrittenByActiveCheckpoint(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            f.state.stop(f.server);
+            expectCheckpointFailure(f);
+            helper.assertTrue(f.state.hunt().isEmpty(), "Explicit idle state remains idle");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void networkWorldRejectsStandaloneSwitch(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            enableNetwork(f);
+            ManhuntService.start(f.server, runner);
+            for (int i = 0; i < 2; i++) {
+                try {
+                    ManhuntNetwork.configure(f.server, ManhuntNetwork.Config.standalone());
+                    throw helper.assertionException("Network world was reopened locally");
+                } catch (IllegalStateException expected) {
+                    helper.assertTrue(ManhuntNetwork.enabled(f.server), "Network ownership retained");
+                }
+                ManhuntService.stop(f.server);
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deadRunnerMustRespawn(GameTestHelper helper) {
+        try (var f = new Fixture(helper, true)) {
+            var runner = f.player();
+            runner.setHealth(0);
+            helper.assertFalse(ManhuntService.start(f.server, runner), "Death screen cannot start a hunt");
+            var replacement = f.respawn(runner);
+            helper.assertTrue(ManhuntService.start(f.server, replacement), "Respawned player can run");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void linkedIntentReplayDoesNotReorderTurns(GameTestHelper helper) throws Exception {
+        try (var f = new Fixture(helper)) {
+            var first = f.player();
+            var second = f.player();
+            var dir = Files.createTempDirectory(f.server.getServerDirectory(), "rotation-test-");
+            var history = dir.resolve("linked-runners.json");
+            var lock = dir.resolve("linked-runners.lock");
+            try {
+                try (var channel = java.nio.channels.FileChannel.open(lock, java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.WRITE); var held = channel.tryLock()) {
+                    helper.assertFalse(LinkedRotation.update(f.server, List.of(), first, dir), "Busy lock defers start");
+                    ManhuntService.tick(f.server);
+                    helper.assertTrue(f.state.hunt().isEmpty(), "Ticks continue without activating");
+                }
+                Files.createDirectory(history);
+                helper.assertFalse(LinkedRotation.update(f.server, List.of(), first, dir), "Broken history blocks start");
+                helper.assertTrue(f.state.hunt().isEmpty() && !hasCompass(second), "No partial hunt");
+                Files.delete(history);
+                helper.assertTrue(LinkedRotation.update(f.server, List.of(), first, dir), "Retry after storage repair");
+                var run = f.state.hunt().orElseThrow();
+                var pending = new ManhuntState();
+                var encoded = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow().getAsJsonObject();
+                encoded.add("pending_linked_start", encoded.remove("hunt"));
+                pending.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, encoded).getOrThrow());
+                ManhuntService.stop(f.server);
+                f.state.restoreNetworkCheckpoint(new ManhuntState());
+                helper.assertTrue(LinkedRotation.update(f.server, List.of(), second, dir), "Other backend commits");
+                String newer = Files.readString(history);
+                ManhuntService.stop(f.server);
+                f.state.restoreNetworkCheckpoint(pending);
+                helper.assertTrue(LinkedRotation.update(f.server, List.of(), null, dir), "Interrupted activation recovers");
+                helper.assertValueEqual(f.state.hunt().orElseThrow(), run, "Exact pending run resumes");
+                helper.assertValueEqual(Files.readString(history), newer, "Repair cannot replace the newer turn");
+            } finally {
+                Files.deleteIfExists(history);
+                Files.deleteIfExists(lock);
+                Files.deleteIfExists(dir);
+            }
+        }
+        helper.succeed();
+    }
+
+    public static final class MissingDeathApi {
+        public static String prepareRunCompletion(UUID id, String result) { throw new AssertionError(); }
+        public static String currentDeathGeneration() { return "test"; }
+    }
+
+    @GameTest
+    public void rejectIncompleteApiAndMailboxAliases(GameTestHelper helper) {
+        try {
+            LinkedHardcoreCompat.validateApi(MissingDeathApi.class);
+            throw helper.assertionException("Missing death API was accepted");
+        } catch (NoSuchMethodException expected) {
+            helper.assertTrue(expected.getMessage().contains("preparePlayerDeath"), "Missing method identified");
+        }
+        for (String path : List.of(".", "a/..")) {
+            try {
+                new ManhuntNetwork.Config(true, "a", path);
+                throw helper.assertionException("Empty normalized mailbox accepted");
+            } catch (IllegalArgumentException expected) { }
+        }
+        new ManhuntNetwork.Config(true, "a".repeat(64), "network");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void issuedStacksAreNotVanillaIngredients(GameTestHelper helper) {
+        try (var f = new Fixture(helper)) {
+            var runner = f.player();
+            var hunter = f.player();
+            ManhuntService.start(f.server, runner);
+            var stack = compass(hunter);
+            helper.assertFalse(stack.is(Items.COMPASS), "Tracker cannot satisfy compass recipes or trades");
+            helper.assertValueEqual(stack.get(DataComponents.ITEM_MODEL), new ItemStack(Items.COMPASS).get(DataComponents.ITEM_MODEL),
+                    "Vanilla compass needle model retained");
+            var stored = stack.copy();
+            stored.setCount(10);
+            hunter.getEnderChestInventory().setItem(1, stored);
+            hunter.getInventory().clearContent();
+            ManhuntService.giveCompass(hunter);
+            helper.assertTrue(hasCompass(hunter), "Storage does not prevent reissue");
+            runner.getInventory().setItem(4, stack.copy());
+            ManhuntService.onPlayerReady(runner);
+            helper.assertTrue(runner.getInventory().getItem(4).isEmpty(), "Runner pickup retired");
+            ManhuntService.stop(f.server);
+            helper.assertTrue(stored.isEmpty(), "Whole stored stack retired");
         }
         helper.succeed();
     }

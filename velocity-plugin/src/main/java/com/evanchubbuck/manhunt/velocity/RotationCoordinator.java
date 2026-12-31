@@ -1,5 +1,6 @@
 package com.evanchubbuck.manhunt.velocity;
 
+import com.evanchubbuck.manhunt.network.RunnerSelection;
 import com.evanchubbuck.manhunt.network.NetworkFiles;
 import com.evanchubbuck.manhunt.network.NetworkFiles.Phase;
 import com.evanchubbuck.manhunt.network.NetworkFiles.Status;
@@ -17,7 +18,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.random.RandomGenerator;
 
@@ -31,6 +35,17 @@ final class RotationCoordinator {
     private final LongSupplier clock;
     private final RandomGenerator random;
     private final Map<String, Status> statuses = new LinkedHashMap<>();
+    private record Routing(String name, Status status, boolean manual) {}
+    private volatile Routing routing;
+    private record Arrival(long attempt, UUID player, boolean success) {}
+    private final ConcurrentLinkedQueue<Arrival> arrivals = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean queued = new AtomicBoolean();
+    private final java.util.concurrent.ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().daemon().name("manhunt-arrivals").factory());
+    private long attempt;
+    private long deadline;
+    private int outstanding;
+    private boolean failed;
     private boolean connecting;
     private boolean halted;
     private long lastNotice;
@@ -61,12 +76,25 @@ final class RotationCoordinator {
     synchronized void tick() {
         if (halted) return;
         try {
+            drain();
+            if (halted) return;
+            if (connecting && clock.getAsLong() >= deadline) {
+                connecting = false;
+                attempt++;
+            }
             refreshStatuses();
+            // Withdraw stale routes immediately. Publish new ones only after reservation.
+            var view = routing;
+            if (view != null) {
+                var fresh = current(view.name, view.status.worldId());
+                if (fresh == null || fresh.phase() != view.status.phase()) routing = null;
+            }
             establishActiveWorld();
             acknowledgeAutomaticStart();
             detectCompletion();
             advanceRotation();
             requestSafeResets();
+            publishRouting();
         } catch (IOException | RuntimeException exception) {
             halt(exception);
         }
@@ -150,7 +178,7 @@ final class RotationCoordinator {
 
     private void countRun(Status status) {
         if (!status.runId().equals(state.lastCountedRunId)) {
-            state.selections.merge(status.runnerId(), 1, Math::addExact);
+            state.selections.put(status.runnerId(), Math.incrementExact(state.count(status.runnerId())));
             state.lastCountedRunId = status.runId();
         }
         state.previousRunner = status.runnerId();
@@ -178,7 +206,7 @@ final class RotationCoordinator {
         }
         Status destination = current(transition.destinationBackend, transition.destinationWorldId);
         if (destination == null) {
-            if (!transition.unverifiedArrivals.isEmpty()) reconcileArrivals(transition, null);
+            if (!transition.unverifiedArrivals.isEmpty()) reconcileArrivals(transition, List.of());
             notice("Waiting for the next Manhunt server to become available.");
             return;
         }
@@ -192,6 +220,7 @@ final class RotationCoordinator {
         }
         if (!transition.moved) {
             if (destination.phase() != Phase.READY) throw new IOException("Reserved destination is no longer a fresh world");
+            publishRouting(); // ServerPreConnect can fire during connect().
             if (!connecting) beginConnections(transition);
             return;
         }
@@ -207,7 +236,7 @@ final class RotationCoordinator {
             // A previous request may already be accepted while its RUNNING heartbeat is still being flushed.
             // Keep its authorization even when an offline candidate must be replaced, including across restarts.
             if (transition.selectedRunner != null) transition.authorizedRunners.add(transition.selectedRunner);
-            transition.selectedRunner = RunnerSelection.choose(ids, transition.previousRunner, state.selections, random)
+            transition.selectedRunner = RunnerSelection.choose(ids, transition.previousRunner, state.counts(ids), random)
                     .orElseThrow();
             transition.authorizedRunners.add(transition.selectedRunner);
             store.save(state); // Persist the exact request before Fabric can accept it.
@@ -237,41 +266,64 @@ final class RotationCoordinator {
         if (rememberParticipants(transition, players)) store.save(state);
         connecting = true;
         notice("Hunt finished. Moving everyone to a fresh world.");
-        List<CompletableFuture<Boolean>> outcomes = new ArrayList<>();
+        long batch = ++attempt;
+        deadline = clock.getAsLong() + 30_000;
+        outstanding = 0;
+        failed = false;
         for (Player player : players) {
             String backend = player.getCurrentServer().map(connection -> connection.getServerInfo().getName()).orElse(null);
             if (backend == null || !config.backendServers().containsKey(backend)
                     || transition.destinationBackend.equals(backend)) continue;
+            UUID id = player.getUniqueId();
+            outstanding++;
             try {
-                outcomes.add(player.createConnectionRequest(registered.get()).connect().handle((result, error) -> {
-                    boolean successful = error == null && result != null && result.isSuccessful()
-                            && registered.get().equals(result.getAttemptedConnection());
-                    if (successful) recordArrival(transition, player.getUniqueId());
-                    if (!successful) logger.warn("Could not move {} to {}; retaining the source world", player.getUsername(),
-                            transition.destinationBackend, error);
-                    return successful;
-                }));
+                player.createConnectionRequest(registered.get()).connect().copy().orTimeout(30, TimeUnit.SECONDS)
+                        .whenComplete((result, error) -> enqueue(new Arrival(batch, id,
+                                error == null && result != null && result.isSuccessful()
+                                        && registered.get().equals(result.getAttemptedConnection()))));
             } catch (RuntimeException exception) {
-                logger.warn("Could not request transfer for {}; retaining the source world", player.getUsername(), exception);
-                outcomes.add(CompletableFuture.completedFuture(false));
+                logger.warn("Could not request transfer for {}", id, exception);
+                enqueue(new Arrival(batch, id, false));
             }
         }
-        CompletableFuture.allOf(outcomes.toArray(CompletableFuture[]::new)).whenComplete((ignored, error) -> {
-            boolean success = error == null && outcomes.stream().allMatch(result -> Boolean.TRUE.equals(result.getNow(false)));
-            finishConnections(transition, success);
-        });
+        if (outstanding == 0) finishConnections(transition, true, List.of());
     }
 
-    private synchronized void recordArrival(ControllerStore.Transition transition, UUID player) {
-        if (halted || state.transition != transition || transition.moved) return;
+    private void enqueue(Arrival arrival) {
+        arrivals.add(arrival);
+        if (queued.compareAndSet(false, true) && !writer.isShutdown()) {
+            writer.schedule(() -> {
+                queued.set(false);
+                drain();
+            }, 20, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    synchronized void drain() {
+        var successful = new ArrayList<UUID>();
+        for (Arrival result; (result = arrivals.poll()) != null;) {
+            if (halted || !connecting || result.attempt != attempt) continue;
+            if (result.success) successful.add(result.player);
+            else failed = true;
+            outstanding--;
+        }
+        if (halted || !connecting) return;
         try {
-            reconcileArrivals(transition, player);
+            if (outstanding == 0) finishConnections(state.transition, !failed, successful);
+            else if (!successful.isEmpty()) reconcileArrivals(state.transition, successful);
         } catch (IOException | RuntimeException exception) {
             halt(exception);
         }
     }
 
-    private boolean reconcileArrivals(ControllerStore.Transition transition, UUID successfulPlayer) throws IOException {
+    synchronized void close() {
+        drain();
+        halted = true;
+        routing = null;
+        writer.shutdown();
+    }
+
+    private boolean reconcileArrivals(ControllerStore.Transition transition, List<UUID> successful) throws IOException {
         var backend = config.backendServers().get(transition.destinationBackend);
         Status status = NetworkFiles.readStatus(backend.statusPath()).orElse(null);
         if (status != null && (!backend.serverId().equals(status.serverId())
@@ -284,9 +336,12 @@ final class RotationCoordinator {
         }
 
         // A successful proxy connection can outlive the session while the world's heartbeat is unavailable.
-        boolean changed = successfulPlayer != null && transition.requiredParticipants.contains(successfulPlayer)
-                && !transition.confirmedArrivals.contains(successfulPlayer)
-                && transition.unverifiedArrivals.add(successfulPlayer);
+        boolean changed = false;
+        for (UUID id : successful) {
+            if (transition.requiredParticipants.contains(id) && !transition.confirmedArrivals.contains(id)) {
+                changed |= transition.unverifiedArrivals.add(id);
+            }
+        }
         boolean verified = status != null && NetworkFiles.isFresh(status, clock.getAsLong(), config.staleSeconds());
         if (verified) {
             if (!transition.unverifiedArrivals.isEmpty()) {
@@ -304,14 +359,14 @@ final class RotationCoordinator {
         return verified;
     }
 
-    private synchronized void finishConnections(ControllerStore.Transition transition, boolean success) {
+    private synchronized void finishConnections(ControllerStore.Transition transition, boolean success, List<UUID> successful) {
         connecting = false;
         if (halted || state.transition != transition || transition.moved) return;
         // New joins are routed to the reserved destination, so this emptiness test remains meaningful.
         boolean sourcesEmpty = config.backendServers().keySet().stream()
                 .filter(name -> !name.equals(transition.destinationBackend)).allMatch(this::serverEmpty);
         try {
-            boolean destinationUnchanged = reconcileArrivals(transition, null);
+            boolean destinationUnchanged = reconcileArrivals(transition, successful);
             boolean allArrived = transition.confirmedArrivals.containsAll(transition.requiredParticipants);
             if (!success || !allArrived || !sourcesEmpty || !destinationUnchanged) {
                 logger.warn("Rotation incomplete (connectionsSucceeded={}, allArrived={}, sourcesEmpty={}, destinationUnchanged={}); retrying without resetting",
@@ -354,22 +409,25 @@ final class RotationCoordinator {
         if (changed) store.save(state);
     }
 
-    synchronized Optional<RegisteredServer> route() {
-        if (halted) return Optional.empty();
+    private void publishRouting() {
         var transition = state.transition;
         String name = transition == null ? state.activeBackend : transition.destinationBackend;
         UUID worldId = transition == null ? state.activeWorldId : transition.destinationWorldId;
-        if (name == null || worldId == null) return Optional.empty();
-        Status status = current(name, worldId);
-        if (status == null || isRetired(name, worldId)
-                || (status.phase() != Phase.READY && status.phase() != Phase.RUNNING)) return Optional.empty();
-        return proxy.getServer(name);
+        Status status = name == null || worldId == null ? null : current(name, worldId);
+        routing = halted || status == null || isRetired(name, worldId)
+                || (status.phase() != Phase.READY && status.phase() != Phase.RUNNING)
+                ? null : new Routing(name, status, transition == null && status.phase() == Phase.READY);
     }
 
-    synchronized boolean canStartManually() {
-        if (halted || state.transition != null) return false;
-        Status status = current(state.activeBackend, state.activeWorldId);
-        return status != null && status.phase() == Phase.READY;
+    Optional<RegisteredServer> route() {
+        var view = routing;
+        return view != null && NetworkFiles.isFresh(view.status, clock.getAsLong(), config.staleSeconds())
+                ? proxy.getServer(view.name) : Optional.empty();
+    }
+
+    boolean canStartManually() {
+        var view = routing;
+        return view != null && view.manual && NetworkFiles.isFresh(view.status, clock.getAsLong(), config.staleSeconds());
     }
 
     private Status current(String name, UUID worldId) {
@@ -399,6 +457,7 @@ final class RotationCoordinator {
 
     private void halt(Exception exception) {
         halted = true;
+        routing = null;
         logger.error("Manhunt routing paused to preserve worlds. Repair the reported problem and restart the proxy.", exception);
     }
 

@@ -354,7 +354,58 @@ class RotationCoordinatorTest {
         assertEquals(1, new ControllerStore(fixture.statePath).load().selections.get(originalRequest.runnerId()));
     }
 
+    @Test
+    void routingAndConnectionCompletionsDoNotWaitForJournalMonitor() throws Exception {
+        var fixture = new Fixture();
+        var runner = fixture.addPlayer("a");
+        var id = runner.getUniqueId();
+        fixture.completed("a", id, 1);
+        fixture.ready("b", 0);
+        var coordinator = fixture.controller();
+        coordinator.tick();
+        var result = mock(ConnectionRequestBuilder.Result.class);
+        when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(fixture.servers.get("b"));
+        synchronized (coordinator) {
+            var route = CompletableFuture.supplyAsync(coordinator::route);
+            var arrival = CompletableFuture.supplyAsync(() -> fixture.pending.get(id).complete(result));
+            assertEquals(fixture.servers.get("b"), route.get(2, java.util.concurrent.TimeUnit.SECONDS).orElseThrow());
+            assertTrue(arrival.get(2, java.util.concurrent.TimeUnit.SECONDS));
+        }
+        coordinator.drain();
+        assertTrue(new ControllerStore(fixture.statePath).load().transition.confirmedArrivals.contains(id));
+        assertFalse(Files.exists(fixture.file("a", "reset.request.json")));
+        coordinator.close();
+    }
+
+    @Test
+    void timedOutConnectionRetriesAndLateSuccessCannotReleaseSource() throws Exception {
+        var fixture = new Fixture();
+        var runner = fixture.addPlayer("a");
+        var id = runner.getUniqueId();
+        fixture.completed("a", id, 1);
+        fixture.ready("b", 0);
+        var coordinator = fixture.controller();
+        coordinator.tick();
+        var stalled = fixture.pending.get(id);
+        fixture.newAttempt(runner);
+        fixture.now += 31_000;
+        fixture.write("a", Phase.COMPLETED, id, 1, fixture.now);
+        fixture.write("b", Phase.READY, null, 0, fixture.now);
+        coordinator.tick();
+        verify(runner, times(2)).createConnectionRequest(fixture.servers.get("b"));
+        var result = mock(ConnectionRequestBuilder.Result.class);
+        when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(fixture.servers.get("b"));
+        stalled.complete(result);
+        coordinator.drain();
+        assertTrue(new ControllerStore(fixture.statePath).load().transition.confirmedArrivals.isEmpty());
+        assertFalse(Files.exists(fixture.file("a", "reset.request.json")));
+    }
+
     private final class Fixture {
+        RotationCoordinator active;
+        long now = NOW;
         final ProxyServer proxy = mock(ProxyServer.class);
         final Map<String, RegisteredServer> servers = new LinkedHashMap<>();
         final Map<String, List<Player>> members = new LinkedHashMap<>();
@@ -414,6 +465,7 @@ class RotationCoordinatorTest {
             when(result.isSuccessful()).thenReturn(successful);
             when(result.getAttemptedConnection()).thenReturn(servers.get("b"));
             pending.get(player.getUniqueId()).complete(result);
+            active.drain(); // deterministic barrier before simulating a process crash
         }
 
         Path file(String name, String file) { return temporary.resolve(name).resolve(file); }
@@ -426,7 +478,8 @@ class RotationCoordinatorTest {
         }
 
         RotationCoordinator controller() throws Exception {
-            return new RotationCoordinator(proxy, config, statePath, LoggerFactory.getLogger("test"), () -> NOW, new Random(1));
+            if (active != null) active.close();
+            return active = new RotationCoordinator(proxy, config, statePath, LoggerFactory.getLogger("test"), () -> now, new Random(1));
         }
         RegisteredServer controllerRoute() throws Exception {
             RotationCoordinator coordinator = controller();

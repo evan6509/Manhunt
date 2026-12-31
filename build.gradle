@@ -22,9 +22,12 @@ base { archivesName = 'manhunt' }
 
 repositories { mavenCentral() }
 
+// Use a single loader across Loom's main and GameTest classpaths for Shared Vitals.
+def combinedTests = project.hasProperty('linkedHardcoreJar') && project.hasProperty('modifierJars')
+def loaderVersion = combinedTests && minecraftTarget == '26.3' ? '0.19.5' : project.loader_version
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc:fabric-loader:${loaderVersion}"
     implementation "net.fabricmc.fabric-api:fabric-api:${fabricVersion}"
 }
 
@@ -60,21 +63,29 @@ sourceSets {
 // Test against an operator-supplied companion JAR without bundling it in Manhunt.
 def linkedHardcoreJar = providers.gradleProperty('linkedHardcoreJar')
 def linkedHardcoreTests = linkedHardcoreJar.isPresent()
+def inactiveTests = providers.gradleProperty('inactiveManhunt').isPresent()
+if (inactiveTests && !linkedHardcoreTests) throw new GradleException('Inactive tests require -PlinkedHardcoreJar')
+def testSuffix = inactiveTests ? '-inactive' : linkedHardcoreTests ? '-linked-hardcore' : ''
 if (linkedHardcoreTests) {
     dependencies {
         gametestRuntimeOnly files(linkedHardcoreJar.get())
+        if (project.hasProperty('modifierJars')) {
+            gametestRuntimeOnly files(project.property('modifierJars').split(File.pathSeparator))
+        }
         gametestRuntimeOnly "net.fabricmc.fabric-api:fabric-api:${minecraftTarget == '26.2' ? '0.156.0+26.2' : fabricVersion}"
     }
 }
 
 tasks.named('processGametestResources') {
-    inputs.property 'linkedHardcoreTests', linkedHardcoreTests
+    inputs.property 'testSuffix', testSuffix
     filesMatching('fabric.mod.json') {
-        expand test_entrypoint: linkedHardcoreTests ? 'ManhuntLinkedHardcoreGameTests' : 'ManhuntGameTests'
+        expand test_entrypoint: inactiveTests ? 'ManhuntInactiveGameTests' : linkedHardcoreTests ? 'ManhuntLinkedHardcoreGameTests' : 'ManhuntGameTests'
     }
 }
 
 tasks.named('build') { dependsOn ':velocity-plugin:build' }
+
+def gameFixture = layout.buildDirectory.dir("gametest${testSuffix}" + (linkedHardcoreTests ? "-${UUID.randomUUID()}" : ""))
 
 loom {
     mods {
@@ -87,8 +98,24 @@ loom {
             name 'Manhunt Game Tests'
             source sourceSets.gametest
             vmArg '-Dfabric-api.gametest'
-            vmArg "-Dfabric-api.gametest.report-file=${layout.buildDirectory.get()}/gametest${linkedHardcoreTests ? '-linked-hardcore' : ''}-results.xml"
-            runDir "${layout.buildDirectory.get()}/gametest${linkedHardcoreTests ? '-linked-hardcore' : ''}"
+            vmArg "-Dfabric-api.gametest.report-file=${layout.buildDirectory.get()}/gametest${testSuffix}-results.xml"
+            runDir gameFixture.get().asFile.absolutePath
+        }
+    }
+}
+
+// Only seed the isolated companion test instance, never the production server.
+if (linkedHardcoreTests) {
+    def fixture = gameFixture.map { it.dir("config/linkedhardcore") }
+    tasks.named('runGametest') {
+        environment.remove('MANHUNT_HISTORY_DIR')
+        doFirst {
+            def config = fixture.get().asFile
+            config.mkdirs()
+            new File(config, 'config.json').text = groovy.json.JsonOutput.toJson([
+                serverId: 'manhunt-test', ackTimeoutSeconds: 10, transferCountdownSeconds: 5, sidebar: true])
+            new File(config, 'modifier.json').text = groovy.json.JsonOutput.toJson([
+                modifier: inactiveTests ? 'none' : 'manhunt'])
         }
     }
 }

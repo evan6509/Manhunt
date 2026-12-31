@@ -29,12 +29,12 @@ final class ManhuntNetwork {
 
     record Config(boolean enabled, String serverId, String controlDirectory) {
         Config {
-            if (enabled && (serverId == null || !serverId.matches("[a-z][a-z0-9-]{0,31}"))) {
+            if (enabled && !NetworkFiles.validServerId(serverId)) {
                 throw new IllegalArgumentException("Manhunt network serverId must be a lowercase backend ID");
             }
             if (enabled && (controlDirectory == null || Path.of(controlDirectory).isAbsolute()
                     || Path.of(controlDirectory).normalize().startsWith("..") || controlDirectory.isBlank()
-                    || Path.of(controlDirectory).normalize().toString().equals("."))) {
+                    || Path.of(controlDirectory).normalize().toString().isEmpty())) {
                 throw new IllegalArgumentException("Manhunt network controlDirectory must stay inside the backend directory");
             }
         }
@@ -42,7 +42,12 @@ final class ManhuntNetwork {
         static Config standalone() { return new Config(false, "a", "network"); }
     }
 
+    static boolean configured(MinecraftServer server) {
+        return BRIDGES.containsKey(server);
+    }
+
     static void onServerStarted(MinecraftServer server) {
+        if (!LinkedHardcoreCompat.active()) return;
         Path file = server.getServerDirectory().resolve("config/manhunt/network.json");
         try {
             Config config;
@@ -61,17 +66,23 @@ final class ManhuntNetwork {
     }
 
     static void configure(MinecraftServer server, Config config) {
+        if (!LinkedHardcoreCompat.active()) return;
         if (config.enabled() && LinkedHardcoreCompat.installed()) {
             throw new IllegalStateException("Linked Hardcore owns world transfers and resets. Set enabled=false in "
                     + "config/manhunt/network.json and remove the Manhunt Velocity plugin from this proxy.");
         }
+        if (!config.enabled() && !Files.notExists(checkpointFile(server))) {
+            throw new IllegalStateException("This world has a Manhunt network checkpoint. Keep the network enabled "
+                    + "and finish rotation, or use a separate standalone world.");
+        }
+        onServerStopped(server);
         Bridge bridge = new Bridge(config, UUID.randomUUID(), server.getServerDirectory().resolve(
                 config.enabled() ? config.controlDirectory() : "network"));
         BRIDGES.put(server, bridge);
         if (config.enabled()) {
             bridge.restoreCheckpoint(server);
             ManhuntState.get(server).disableLocatorBar(server);
-            bridge.tick(server);
+            bridge.tick(server, true);
         }
     }
 
@@ -83,8 +94,8 @@ final class ManhuntNetwork {
     static boolean enabled(MinecraftServer server) { return config(server).enabled(); }
 
     static boolean canStart(MinecraftServer server, UUID requestedRunId) {
-        if (LinkedHardcoreCompat.waiting(server)) return false;
-        if (!enabled(server)) return true;
+        if (!LinkedHardcoreCompat.active() || LinkedHardcoreCompat.waiting(server)) return false;
+        if (!enabled(server)) return LinkedHardcoreCompat.installed() || ManhuntState.get(server).completedRun().isEmpty();
         var state = ManhuntState.get(server);
         if (state.completedRun().isPresent()) return false;
         Bridge bridge = BRIDGES.get(server);
@@ -100,7 +111,7 @@ final class ManhuntNetwork {
         Bridge bridge = BRIDGES.get(server);
         if (bridge == null || !bridge.config.enabled()) return true;
         if (ManhuntState.get(server).completedRun().isPresent()) freezePlayers(server);
-        boolean durable = bridge.writeStatus(server);
+        boolean durable = bridge.writeStatus(server, true);
         // A failed start must roll back before vanilla saves it. A completion also
         // tries the independent native save, so a single checkpoint IO failure
         // cannot silently resurrect the run after a crash. Status still waits.
@@ -112,16 +123,26 @@ final class ManhuntNetwork {
 
     static void tick(MinecraftServer server) {
         Bridge bridge = BRIDGES.get(server);
-        if (bridge != null && bridge.config.enabled() && server.getTickCount() % 20 == 0) bridge.tick(server);
+        if (bridge == null || !bridge.config.enabled()) return;
+        if (server.getTickCount() % 20 == 0) bridge.tick(server, false);
+        else if (bridge.waiting) bridge.hold(server);
+    }
+
+    static void sampled(MinecraftServer server) {
+        Bridge bridge = BRIDGES.get(server);
+        if (bridge != null && bridge.config.enabled()) bridge.writeStatus(server, false);
     }
 
     static void onPlayerReady(MinecraftServer server) {
-        if (enabled(server) && ManhuntState.get(server).completedRun().isPresent()) freezePlayers(server);
+        if (!enabled(server)) return;
+        if (ManhuntState.get(server).completedRun().isPresent()) freezePlayers(server);
+        else BRIDGES.get(server).updateWait(server);
     }
 
     static void onServerStopped(MinecraftServer server) {
         // Leave an acknowledged RESETTING status intact for the controller's crash recovery.
-        BRIDGES.remove(server);
+        var old = BRIDGES.remove(server);
+        if (old != null) old.writer.close();
     }
 
     static Path checkpointFile(MinecraftServer server) {
@@ -137,11 +158,74 @@ final class ManhuntNetwork {
         }
     }
 
+    /** One server-thread producer. Only the most recent queued heartbeat is useful.
+     * A synchronous lifecycle change fences every publication already in progress. */
+    static final class OrderedWriter<T> implements AutoCloseable {
+        private final java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor(
+                Thread.ofPlatform().daemon().name("manhunt-heartbeat").factory());
+        private final java.util.concurrent.atomic.AtomicReference<T> latest = new java.util.concurrent.atomic.AtomicReference<>();
+        private final java.util.function.Predicate<T> publish;
+
+        OrderedWriter(java.util.function.Predicate<T> publish) { this.publish = publish; }
+
+        void submit(T snapshot) {
+            if (latest.getAndSet(snapshot) == null) executor.execute(() -> {
+                var pending = latest.getAndSet(null);
+                if (pending != null) publish.test(pending);
+            });
+        }
+
+        boolean commit(T snapshot) {
+            latest.set(null);
+            return java.util.concurrent.CompletableFuture.supplyAsync(() -> publish.test(snapshot), executor).join();
+        }
+
+        @Override public void close() { executor.close(); }
+    }
+
     private static final class Bridge {
         final Config config;
         final UUID bootId;
         final Path directory;
         boolean resetting;
+        boolean waiting;
+        final OrderedWriter<Publication> writer = new OrderedWriter<>(this::publish);
+        DurableState persisted;
+        private record Publication(Path path, DurableState checkpoint, NetworkFiles.Status status) {}
+
+        // Player tags survive disconnect and process restart together with spectator mode.
+        private static final String HOLD = "manhunt.wait.";
+
+        void updateWait(MinecraftServer server) {
+            var state = ManhuntState.get(server);
+            waiting = state.hunt().isEmpty() && !canStart(server, null);
+            hold(server);
+        }
+
+        void hold(MinecraftServer server) {
+            for (var player : server.getPlayerList().getPlayers()) {
+                String tag = player.entityTags().stream().filter(value -> value.startsWith(HOLD)).findFirst().orElse(null);
+                if (tag == null && !waiting) continue;
+                if (tag == null) {
+                    tag = HOLD + player.gameMode().name() + "," + player.getX() + "," + player.getY() + "," + player.getZ();
+                    if (!player.addTag(tag)) {
+                        player.connection.disconnect(Component.literal("Unable to save waiting mode. Contact an operator."));
+                        continue;
+                    }
+                }
+                var parts = tag.substring(HOLD.length()).split(",");
+                if (!waiting) {
+                    player.setGameMode(GameType.valueOf(parts[0]));
+                    player.removeTag(tag);
+                    continue;
+                }
+                if (!player.isSpectator()) player.setGameMode(GameType.SPECTATOR);
+                if (player.getCamera() != player) player.setCamera(player);
+                double x = Double.parseDouble(parts[1]), y = Double.parseDouble(parts[2]), z = Double.parseDouble(parts[3]);
+                if (player.distanceToSqr(x, y, z) > 0.25) player.teleportTo(x, y, z);
+                if (server.getTickCount() % 20 == 0) player.sendOverlayMessage(Component.literal("Waiting for the next hunt..."));
+            }
+        }
 
         Bridge(Config config, UUID bootId, Path directory) {
             this.config = config;
@@ -166,6 +250,10 @@ final class ManhuntNetwork {
                 if (current.hasEstablishedWorldIdentity() && !current.worldId().equals(saved.worldId())) {
                     throw new IOException("Checkpoint belongs to a different world");
                 }
+                if (current.hasEstablishedWorldIdentity() && current.hunt().isEmpty()
+                        && current.completedRun().isEmpty() && saved.hunt().isPresent()) {
+                    throw new IOException("Native idle state conflicts with an active checkpoint. Reconcile the backup before starting");
+                }
                 if (current.completedRun().isPresent() && !current.completedRun().equals(saved.completedRun())) {
                     throw new IOException("Checkpoint would roll a completed hunt backward");
                 }
@@ -173,6 +261,10 @@ final class ManhuntNetwork {
                     UUID runId = current.hunt().orElseThrow().runId();
                     boolean sameActive = saved.hunt().map(hunt -> hunt.runId().equals(runId)).orElse(false);
                     boolean sameFinished = saved.completedRun().map(run -> run.runId().equals(runId)).orElse(false);
+                    if (sameActive && !current.hunt().orElseThrow().runnerId().equals(saved.hunt().orElseThrow().runnerId()))
+                        throw new IOException("Conflicting runner identity");
+                    if (sameActive && current.hasEstablishedWorldIdentity()
+                            && current.sampleRevision() > saved.sampleRevision()) return;
                     if (!sameActive && !sameFinished) throw new IOException("Checkpoint would forget an active hunt");
                 }
                 current.restoreNetworkCheckpoint(saved);
@@ -181,7 +273,7 @@ final class ManhuntNetwork {
             }
         }
 
-        void tick(MinecraftServer server) {
+        void tick(MinecraftServer server, boolean immediate) {
             var state = ManhuntState.get(server);
             if (state.completedRun().isPresent()) {
                 freezePlayers(server);
@@ -190,39 +282,54 @@ final class ManhuntNetwork {
                         && reset.get().runId().equals(state.completedRun().orElseThrow().runId())
                         && server.getPlayerCount() == 0;
             } else if (state.hunt().isEmpty()) {
+                updateWait(server);
                 var start = NetworkFiles.readStart(directory.resolve("start.request.json"));
                 if (start.isPresent() && start.get().worldId().equals(state.worldId()) && server.getPlayerCount() >= 2
                         && canStart(server, start.get().runId())) {
                     var runner = server.getPlayerList().getPlayer(start.get().runnerId());
-                    if (runner != null) ManhuntService.start(server, runner, start.get().runId());
+                    if (runner != null && ManhuntService.start(server, runner, start.get().runId())) return;
                 }
+            } else if (waiting || immediate) {
+                updateWait(server);
             }
-            writeStatus(server);
+            writeStatus(server, immediate);
         }
 
-        boolean writeStatus(MinecraftServer server) {
+        boolean writeStatus(MinecraftServer server, boolean immediate) {
             var state = ManhuntState.get(server);
             var hunt = state.hunt().orElse(null);
             var finished = state.completedRun().orElse(null);
             var phase = hunt != null ? NetworkFiles.Phase.RUNNING : finished != null
                     ? (resetting ? NetworkFiles.Phase.RESETTING : NetworkFiles.Phase.COMPLETED) : NetworkFiles.Phase.READY;
-            try {
-                // Minecraft's SavedData writer can swallow IO failures. This fsynced checkpoint is
-                // authoritative on reboot, and must succeed before advertising readiness or completion.
-                NetworkFiles.writeAtomic(checkpointFile(server), new DurableState(NetworkFiles.SCHEMA,
-                        ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()));
-                state.confirmWorldIdentity();
-            } catch (IOException | RuntimeException error) {
-                LOGGER.error("Unable to persist Manhunt network state; transition will wait", error);
-                return false;
-            }
-            try {
-                NetworkFiles.writeAtomic(directory.resolve("status.json"), new NetworkFiles.Status(
+            var snapshot = new Publication(checkpointFile(server), new DurableState(NetworkFiles.SCHEMA,
+                    ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow()), new NetworkFiles.Status(
                         NetworkFiles.SCHEMA, config.serverId(), state.worldId(), bootId, phase,
                         hunt != null ? hunt.runId() : finished != null ? finished.runId() : null,
                         hunt != null ? hunt.runnerId() : finished != null ? finished.runnerId() : null,
                         hunt != null ? hunt.runnerName() : finished != null ? finished.runnerName() : null,
                         finished == null ? null : finished.outcome(), server.getPlayerCount(), System.currentTimeMillis()));
+            if (immediate) {
+                // Starts must know whether to roll back, and shutdown must drain all earlier writes.
+                boolean durable = writer.commit(snapshot);
+                if (durable) state.confirmWorldIdentity();
+                return durable;
+            }
+            writer.submit(snapshot);
+            return true;
+        }
+
+        private boolean publish(Publication snapshot) {
+            try {
+                if (!snapshot.checkpoint.equals(persisted) || !Files.isRegularFile(snapshot.path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    NetworkFiles.writeAtomic(snapshot.path, snapshot.checkpoint, 65_536);
+                    persisted = snapshot.checkpoint;
+                }
+            } catch (IOException | RuntimeException error) {
+                LOGGER.error("Unable to persist Manhunt network state; transition will wait", error);
+                return false;
+            }
+            try {
+                NetworkFiles.writeAtomic(directory.resolve("status.json"), snapshot.status, 65_536);
             } catch (IOException | RuntimeException error) {
                 LOGGER.error("Unable to publish Manhunt network status; rotation will wait", error);
             }

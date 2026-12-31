@@ -6,6 +6,41 @@ The Velocity plugin keeps its established `+mc26.2` filename and unchanged
 network protocol. Release staging requires both Fabric artifacts, the existing
 Velocity artifact, and the 26.2 Docker source ZIP.
 
+## Modifier selection verified on 2026-12-25
+
+With Linked Hardcore, Shared Vitals, Death Swap and Manhunt installed together,
+both Minecraft targets passed 25 GameTests with Manhunt selected and 3 with
+no modifier selected. Counts include the built-in smoke test. The inactive
+suite also exercised a standby assignment refresh before a simulated join.
+The single-modifier linked suite passed 25 tests per target, and each
+standalone suite passed 34.
+
+| Minecraft | Combined test Loader | Selector-enabled Linked Hardcore JAR SHA-256 |
+| --- | --- | --- |
+| 26.2 | 0.19.3 | `60c90efe42ae684707b7942d6800382632fec0cb59012b4ad7ed9d976b08be96` |
+| 26.3 | 0.19.5 | `5ef2026e1bc4459d37407620f7d11e6ae312b07d079614c730e75df5c8f4259c` |
+
+The combined 26.3 server requires Loader 0.19.5 or later for Shared Vitals.
+These local tests use embedded connections and disposable worlds. They do
+not verify live proxy commands, player transfers or backend rotation.
+
+## Earlier Linked Hardcore victory support verified on 2026-12-25
+
+Disposable Java 25 servers passed all 25 linked GameTests on each target,
+including the built-in `minecraft:always_pass`. The tests used separate
+Linked Hardcore 0.1.0 builds with the victory API. Use the matching companion
+and a protocol 4 proxy. Older death-only builds share the same version label.
+
+| Minecraft | Tested companion SHA-256 |
+| --- | --- |
+| 26.2 | `6dc85e23daf89c6bee5fd18fb8e41c10f59e32cfde9749ded73ee17391973d03` |
+| 26.3 | `19a404667bac9a548cf791849552b1cd2d85043d4051f46a439d8fe3ad4920a5` |
+
+Both standalone suites passed all 34 tests. The Fabric and Velocity JAR
+checks, 22 Velocity tests and 23 Docker controller tests passed. The linked
+fixtures exercise embedded player connections and simulated world replacement.
+Live proxy transfers and repeated backend resets remain unverified.
+
 ## Upstream evidence checked on 2026-10-24
 
 - [Fabric Maven metadata](https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml)
@@ -24,7 +59,7 @@ Velocity artifact, and the 26.2 Docker source ZIP.
   preserve the 26.2 call and use `Prediction.SERVER_ONLY` for 26.3's server-created
   compass. No Linked Hardcore protocol or transfer/recovery code changed.
 
-## Validation
+## Historical validation before victory support
 
 Use exported `JAVA_HOME` pointing to JDK 25, `--no-daemon --max-workers=1`, and
 sequential target builds with `--project-cache-dir .gradle/26.2` or `.gradle/26.3`.

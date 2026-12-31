@@ -82,5 +82,6 @@ public final class ManhuntVelocityPlugin {
     @Subscribe
     public void shutdown(ProxyShutdownEvent event) {
         if (poll != null) poll.cancel();
+        if (coordinator != null) coordinator.close();
     }
 }

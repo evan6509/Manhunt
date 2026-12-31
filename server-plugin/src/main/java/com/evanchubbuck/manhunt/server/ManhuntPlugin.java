@@ -7,11 +7,17 @@ import org.bukkit.event.Listener;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class ManhuntPlugin extends JavaPlugin {
+    private HuntService service;
+
+    @Override
+    public void onDisable() {
+        if (service != null) service.shutdown();
+    }
+
     @Override
     public void onEnable() {
         Tasks tasks = Tasks.create(this);
         var worldId = getServer().getWorlds().getFirst().getUID();
-        HuntService service;
         try {
             var store = new HuntStore(getDataFolder().toPath().resolve(worldId + ".properties"));
             service = new HuntService(tasks, store, GameRule.LOCATOR_BAR);

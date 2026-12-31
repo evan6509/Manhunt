@@ -24,6 +24,10 @@ public final class NetworkFiles {
 
     private NetworkFiles() {}
 
+    public static boolean validServerId(String id) {
+        return id != null && id.matches("[a-z][a-z0-9-]{0,63}") && !id.equals("try");
+    }
+
     public enum Phase { READY, RUNNING, COMPLETED, RESETTING }
 
     public record Status(int schemaVersion, String serverId, UUID worldId, UUID bootId, Phase phase,
@@ -31,7 +35,7 @@ public final class NetworkFiles {
                          int playerCount, long updatedAt) {
         public Status {
             schema(schemaVersion);
-            if (serverId == null || !serverId.matches("[a-z][a-z0-9-]{0,63}")) {
+            if (!validServerId(serverId)) {
                 throw new IllegalArgumentException("Invalid serverId");
             }
             Objects.requireNonNull(worldId, "worldId");
@@ -105,12 +109,17 @@ public final class NetworkFiles {
     }
 
     public static void writeAtomic(Path path, Object value) throws IOException {
+        writeAtomic(path, value, Integer.MAX_VALUE);
+    }
+
+    public static void writeAtomic(Path path, Object value, int limit) throws IOException {
         Objects.requireNonNull(value, "value");
         Path absolute = path.toAbsolutePath();
         Files.createDirectories(absolute.getParent());
         Path temporary = Files.createTempFile(absolute.getParent(), absolute.getFileName().toString(), ".tmp");
         try {
             ByteBuffer bytes = StandardCharsets.UTF_8.encode(GSON.toJson(value) + "\n");
+            if (bytes.remaining() > limit) throw new IOException("Oversized state for " + path);
             try (FileChannel file = FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
                 while (bytes.hasRemaining()) file.write(bytes);
                 file.force(true); // A completed checkpoint must reach storage before any transfer/reset.

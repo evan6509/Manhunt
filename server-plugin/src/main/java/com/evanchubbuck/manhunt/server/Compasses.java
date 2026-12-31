@@ -16,11 +16,24 @@ final class Compasses {
     private final Tasks tasks;
     private final Server server;
     private final NamespacedKey marker;
+    private final NamespacedKey stamp;
     private final Supplier<Hunt> current;
+    private record Snapshot(Hunt hunt, boolean loaded, String value) {}
+    private volatile Snapshot cached;
+
+    private String stamp(Hunt hunt, boolean loaded) {
+        var snapshot = cached;
+        if (snapshot == null || snapshot.hunt != hunt || snapshot.loaded != loaded) {
+            snapshot = new Snapshot(hunt, loaded, hunt.toString() + (loaded ? "/loaded" : "/offline"));
+            cached = snapshot;
+        }
+        return snapshot.value;
+    }
 
     Compasses(Tasks tasks, Supplier<Hunt> current) {
         this.tasks = tasks;
         server = tasks.plugin.getServer();
+        stamp = new NamespacedKey(tasks.plugin, "snapshot");
         marker = new NamespacedKey(tasks.plugin, "manhunt_compass");
         this.current = current;
     }
@@ -37,7 +50,7 @@ final class Compasses {
         var cursor = view.getCursor();
         if (marked(cursor)) {
             carried = true;
-            if (apply(cursor, target)) view.setCursor(cursor);
+            if (apply(cursor, target)) view.setCursor(target == null ? null : cursor);
         }
         if (!runner) {
             Inventory top = view.getTopInventory();
@@ -47,9 +60,15 @@ final class Compasses {
             });
         }
         if (!give || carried || target == null || !target.sameRun(current.get())) return;
+        int slot = inventory.firstEmpty();
+        if (slot < 0) {
+            for (var nearby : player.getNearbyEntities(3, 3, 3)) {
+                if (nearby instanceof org.bukkit.entity.Item item && tasks.ownsItem(item)
+                        && player.getUniqueId().equals(item.getOwner()) && marked(item.getItemStack())) return;
+            }
+        }
         ItemStack compass = new ItemStack(Material.COMPASS);
         apply(compass, target);
-        int slot = inventory.firstEmpty();
         if (slot >= 0) {
             inventory.setItem(slot, compass);
         } else {
@@ -65,7 +84,7 @@ final class Compasses {
             var stack = inventory.getItem(slot);
             if (!marked(stack)) continue;
             found = true;
-            if (apply(stack, target)) inventory.setItem(slot, stack);
+            if (apply(stack, target)) inventory.setItem(slot, target == null ? null : stack);
         }
         return found;
     }
@@ -77,18 +96,15 @@ final class Compasses {
     }
 
     boolean apply(ItemStack stack, Hunt target) {
-        var meta = (CompassMeta) stack.getItemMeta();
         if (target == null) {
-            meta.getPersistentDataContainer().remove(marker);
-            meta.setDisplayName(null);
-            meta.setLore(null);
-            // Strip the compass-specific component completely. On Paper setLodestone(null)
-            // alone leaves an empty lodestone tracker and a spinning, enchanted compass.
-            var common = server.getItemFactory().asMetaFor(meta, Material.STONE);
-            return stack.setItemMeta(server.getItemFactory().asMetaFor(common, Material.COMPASS));
+            stack.setAmount(0);
+            return true;
         }
-
+        var meta = (CompassMeta) stack.getItemMeta();
         var world = server.getWorld(target.world());
+        var snapshot = stamp(target, world != null);
+        if (snapshot.equals(meta.getPersistentDataContainer().get(stamp, PersistentDataType.STRING))) return false;
+        meta.getPersistentDataContainer().set(stamp, PersistentDataType.STRING, snapshot);
         var location = world == null ? null : new Location(world, target.x(), target.y(), target.z());
         meta.getPersistentDataContainer().set(marker, PersistentDataType.BYTE, (byte) 1);
         meta.setLodestone(location);

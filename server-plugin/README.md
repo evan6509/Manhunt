@@ -3,8 +3,8 @@
 One Java 25 plugin JAR targets Minecraft 26.2 and 26.3 on all four platforms.
 It runs a single standalone hunt across the server's loaded worlds. Vanilla
 clients can play. This directory has its own Gradle settings and uses the
-repository wrapper. The Fabric build, Docker images, Velocity plugin and release
-workflows are unchanged.
+repository wrapper. The release workflow sets `MANHUNT_VERSION` for the plugin
+and checks the version in `plugin.yml` when combining artifacts.
 
 ## Build and install
 
@@ -14,7 +14,7 @@ With `JAVA_HOME` pointing to JDK 25, run from the repository root.
 ./gradlew -p server-plugin --no-daemon --max-workers=1 build
 ```
 
-Copy **only** `server-plugin/build/libs/manhunt-server-1.0.0.jar` into the
+Copy **only** `server-plugin/build/libs/manhunt-server-<version>.jar` into the
 stopped server's `plugins/` directory and start the server normally. No Fabric
 API, proxy, client mod or companion plugin is required. Run `/manhunt status`
 to check that the command registered. Run `/manhunt stop` before removing the
@@ -34,7 +34,9 @@ be alive and can start alone. Everyone else hunts, including players who join
 later. Hunters receive a compass at start, on join and after respawn. A carried
 compass, including one in the offhand or on the cursor, prevents duplicates.
 With full storage a new compass drops at the hunter's feet with pickup reserved
-for that player. There is no replacement cooldown.
+for that player. Repeated requests reuse nearby owned drops. There is no
+replacement cooldown. Issued trackers are removed when retired. They cannot
+be used as payment for trades or ingredients in crafting grids or crafters.
 
 Runner death awards the hunters a win. An Ender Dragon defeat credited by
 Bukkit to the runner awards the runner a win. The plugin records the hunt on
@@ -56,8 +58,13 @@ manual stops end the hunt in place.
   are processed when accessible again.
 - The locator bar is disabled across loaded worlds for the hunt. Each world's
   original value is recorded before the change. A world unloaded at the end
-  has its pending restoration applied when loaded again.
+  has its pending restoration applied when loaded again. The world also
+  carries a marker with its original setting for crash recovery.
 - Keep `plugins/Manhunt/<primary-world-UUID>.properties` with the world backup.
+  Include the adjacent `.properties.finished` record in backups. It records
+  the finished run if replacing the active file fails. A pending completion
+  blocks new starts until storage recovers. Check the log and restore write
+  access before shutting down if a save fails. The plugin retries at shutdown.
   The plugin writes via an atomic file replacement. It resumes an active hunt
   and its last snapshot after restart, starting a new 1,200-tick interval.
   A malformed save disables the plugin and is preserved for recovery.

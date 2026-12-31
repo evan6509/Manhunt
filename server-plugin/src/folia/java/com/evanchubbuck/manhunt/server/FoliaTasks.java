@@ -75,6 +75,11 @@ final class FoliaTasks extends Tasks implements Listener {
     }
 
     @Override
+    boolean ownsItem(org.bukkit.entity.Item item) {
+        return plugin.getServer().isOwnedByCurrentRegion(item);
+    }
+
+    @Override
     void container(Player viewer, Inventory inventory, Runnable task) {
         var server = plugin.getServer();
         // Moving inventories follow their holder. Never query a remote entity's location.
