@@ -12,9 +12,10 @@ Each release contains:
 - `manhunt-<version>+mc26.4.jar` for Fabric 26.4 with API >=0.169.4 and Loader >=0.20.1.
 - `manhunt-<version>+mc26.4.1.jar` for Fabric 26.4.1 with API >=0.170.1 and Loader >=0.20.1.
 - `manhunt-velocity-<version>+mc26.2.jar`: the Velocity proxy plugin, requiring Java 25.
+- `manhunt-server.jar` for [standalone Spigot, Paper, Purpur and Folia servers](../server-plugin/README.md) on 26.2 and 26.3.
 - `manhunt-docker-<version>+mc26.2.zip`: source, Gradle wrapper, and Docker deployment setup.
 - `CHANGELOG.md`: GitHub pull request notes, direct commits, and installation instructions.
-- `SHA256SUMS`: hashes of the five JARs, deployment ZIP, and changelog.
+- `SHA256SUMS`: hashes of the six JARs, deployment ZIP, and changelog.
 
 For a single server, install the Fabric JAR alongside Fabric API in `mods`.
 For fresh worlds after each run, extract the Docker ZIP, copy `.env.example` to
@@ -45,6 +46,9 @@ done
 python3 scripts/verify_velocity_jar.py
 python3 scripts/package_release.py
 python3 scripts/verify_release_assets.py
+./gradlew -p server-plugin --no-daemon --max-workers=1 clean build
+cp "server-plugin/build/libs/manhunt-server-$MANHUNT_VERSION.jar" build/release/manhunt-server.jar
+INCLUDE_SERVER_PLUGIN=true python3 scripts/verify_release_assets.py
 ```
 
 Build the targets sequentially, starting with the 26.2 clean because it removes
@@ -53,7 +57,10 @@ The Docker ZIP and image remain pinned to 26.2. Staging verifies all four Fabric
 JARs against their exact target, version, API and Loader requirements.
 
 Staging requires an empty `build/release`; a clean Gradle build removes previous
-staging output. The workflow verifies the same artifact set again after download.
+staging output. The workflow builds the server plugin in its own job. After
+download it verifies the combined set, including the version and entrypoint
+in `manhunt-server.jar`. Publication requires successful standalone builds,
+all four active and inactive Linked Hardcore suites, and server plugin tests.
 Publication first creates an unpublished draft, verifies every downloaded asset
 against the build, and only then publishes. The workflow reads the release back
 by tag and checks that GitHub reports a published stable release with every

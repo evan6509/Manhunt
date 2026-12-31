@@ -87,8 +87,9 @@ containers. Its layout is:
     forwarding.secret
     plugins/manhunt/config.json
     plugins/manhunt/controller-state.json
+    plugins/manhunt/controller-state.json.history/ (after runner counts grow)
   server-a/
-    world/
+    world/manhunt-network.json
     archive/world-<completed-world-UUID>/
     network/status.json
     network/start.request.json
@@ -102,17 +103,26 @@ containers. Its layout is:
     (same backend layout)
 ```
 
+Back up the entire proxy plugin directory together. The controller journal can
+reference separate runner count files. Keep the proxy and backends on matching
+versions, including when restoring a backup.
+
+The proxy reserves a fresh destination before transferring players. Arrivals
+wait in spectator mode at their entry point until everyone required has arrived
+and the selected living runner starts. A failed transfer remains required even
+if that player disconnects. They can reconnect to the reserved world. The
+proxy retries stalled connections after 30 seconds.
+
 Managed backends set `pause-when-empty-seconds=0` on every boot so an
 empty standby continues to send heartbeats. The proxy tracks login attempts
 that were already approved for the old world. It waits for those connections
 to finish or disconnect before allowing reset or automatic start. A successful
 reconnect to the reserved world counts even if the player leaves between polls.
 
-The proxy reserves a fresh destination before transferring players. It requests
-the vacated backend's reset only for that completed world and run. The Fabric
+The proxy requests the vacated backend's reset only for that completed world and run. The Fabric
 backend confirms `RESETTING` with zero players and matching world/run UUIDs.
 The Docker controller records that acknowledgement, stops the JVM, confirms
-that it exited, and renames **only `world/`** into its UUID-named archive. It
+that it exited, then renames **only `world/`** into its UUID-named archive. It
 never deletes the completed world. Minecraft stores dimensions, player data,
 advancements, and statistics inside that world folder, so the replacement world
 also starts with fresh inventories and progress. Server-level settings remain.
@@ -136,7 +146,24 @@ world, stop all three containers first and restore the archived folder using
 your backup process. That restoration also restores its completed Manhunt state;
 administrative recovery is separate from automatic rotation.
 
+A missing or inconsistent checkpoint blocks the rename. Preserve the transaction,
+mailboxes and world together and reconcile the backup before restarting. A world
+with a network checkpoint cannot be opened with the bridge disabled. Keep network
+mode enabled through completion and rotation. Use a separate world directory for
+standalone play. An established idle native save with an active checkpoint needs
+operator reconciliation. If only the native identity is missing, Fabric can
+recover it from a consistent checkpoint. For matching active runs, the highest
+saved sample revision wins.
+
 ## Network configuration
+
+Set `pause-when-empty-seconds=0` in **both** backend `server.properties` files
+for a manual deployment. Docker applies this on every boot. Empty servers need
+to tick to keep their five-second routing heartbeats fresh. Give each backend
+its own control directory under the server root and configure Velocity with
+the corresponding `status.json` path. Server IDs use 1–64 lowercase ASCII
+letters, digits and hyphens, start with a letter and exclude `try`.
+
 
 The image pins Fabric Loader 0.19.3, Fabric API 0.154.2+26.2,
 [FabricProxy-Lite 2.12.0](https://modrinth.com/mod/fabricproxy-lite/version/CsEpiziv),

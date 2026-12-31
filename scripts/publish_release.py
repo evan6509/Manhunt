@@ -55,7 +55,7 @@ def commit_notes(previous, commit, repository):
 
 
 def write_changelog(path, version, assets, metadata, notes, repository, commit, commits):
-    plugin, deployment = assets[-2:]
+    plugin, deployment, *server = assets[len(metadata):]
     requirements = []
     for minecraft, info in metadata.items():
         depends = info["depends"]
@@ -63,6 +63,9 @@ def write_changelog(path, version, assets, metadata, notes, repository, commit, 
             f"- Minecraft {minecraft} uses `manhunt-{info['version']}.jar` with Fabric API `{depends['fabric-api']}` "
             f"for {minecraft}, Fabric Loader `{depends['fabricloader']}`, and Java `{depends['java']}`.")
     installs = "\n".join(requirements)
+    server_install = (f"Install `{server[0].name}` in the standalone server's `plugins/` folder. "
+                      f"See [supported servers](https://github.com/{repository}/blob/{commit}/server-plugin/README.md).\n\n"
+                      if server else "")
     path.write_text(
         f"# Manhunt {version}\n\n{notes.strip()}\n\n"
         f"## Commits\n\n{commits}\n\n"
@@ -75,6 +78,7 @@ def write_changelog(path, version, assets, metadata, notes, repository, commit, 
         f"The standalone Velocity plugin is `{plugin.name}` for the proxy's `plugins` folder. "
         f"It requires Java 25 and the matching Fabric mod plus Docker rotation controller. "
         f"Use the bundled Docker setup for the complete network.\n\n"
+        f"{server_install}"
         f"Source: [{commit[:7]}](https://github.com/{repository}/commit/{commit}).\n",
         encoding="utf-8")
 
@@ -159,7 +163,7 @@ def main():
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(f"Published [{tag}]({url}) with all {len(metadata)} Fabric JARs, Velocity plugin, "
-                          "Docker source bundle, changelog, and checksums.\n")
+                          "Docker source bundle, server plugin, changelog, and checksums.\n")
 
 
 if __name__ == "__main__":

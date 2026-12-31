@@ -3,11 +3,13 @@ package com.evanchubbuck.manhunt;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
+import com.mojang.serialization.MapCodec;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.Permissions;
 
 final class ManhuntCommands {
@@ -21,10 +23,29 @@ final class ManhuntCommands {
             "Waiting for Linked Hardcore to transfer everyone to a fresh world.");
     private static final SimpleCommandExceptionType START_FAILED = error("Unable to save the new hunt. Check the server log and try again.");
 
+    // 26.4 converts command requirements to PermissionProviderCheck. The selector must
+    // still be evaluated on each parse because a standby can be reassigned before login.
+    enum Active implements PermissionCheck {
+        INSTANCE;
+
+        static final MapCodec<Active> CODEC = MapCodec.unit(INSTANCE);
+
+        @Override
+        public boolean check(PermissionSet permissions) {
+            return LinkedHardcoreCompat.active();
+        }
+
+        @Override
+        public MapCodec<Active> codec() {
+            return CODEC;
+        }
+    }
+
     private ManhuntCommands() {}
 
     static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("manhunt")
+                .requires(Commands.hasPermission(Active.INSTANCE))
                 .executes(context -> status(context.getSource()))
                 .then(Commands.literal("start")
                         .requires(Commands.hasPermission(GAMEMASTER))
@@ -34,7 +55,9 @@ final class ManhuntCommands {
                                 throw (LinkedHardcoreCompat.waiting(context.getSource().getServer())
                                         ? WAITING_FOR_LINKED_WORLD : WAITING_FOR_WORLD).create();
                             }
-                            if (!ManhuntService.start(context.getSource().getServer(), EntityArgument.getPlayer(context, "player"))) {
+                            var runner = EntityArgument.getPlayer(context, "player");
+                            if (!runner.isAlive()) throw error("The runner must respawn before starting.").create();
+                            if (!ManhuntService.start(context.getSource().getServer(), runner)) {
                                 throw START_FAILED.create();
                             }
                             context.getSource().sendSuccess(() -> Component.literal("Manhunt started."), true);
@@ -68,7 +91,9 @@ final class ManhuntCommands {
                     ? LinkedHardcoreCompat.waiting(source.getServer())
                             ? "Waiting for Linked Hardcore to transfer everyone to a fresh world."
                             : "Waiting for the fresh world and automatic runner selection."
-                    : "No manhunt is running. Use /manhunt start <player>."), false);
+                    : LinkedHardcoreCompat.installed() && state.completedRun().isEmpty()
+                            ? "Manhunt starts automatically with two living survival players."
+                            : "No manhunt is running. Use /manhunt start <player>."), false);
         } else {
             var hunt = state.hunt().orElseThrow();
             boolean online = source.getServer().getPlayerList().getPlayer(hunt.runnerId()) != null;

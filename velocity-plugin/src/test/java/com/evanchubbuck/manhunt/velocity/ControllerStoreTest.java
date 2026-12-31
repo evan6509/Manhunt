@@ -70,6 +70,29 @@ class ControllerStoreTest {
     }
 
     @Test
+    void largeHistoryMovesOutOfJournalAndOversizeReplacementPreservesLastState() throws Exception {
+        var path = temporary.resolve("controller.json");
+        var store = new ControllerStore(path);
+        var state = new ControllerStore.State();
+        for (int i = 0; i < 1025; i++) state.selections.put(new UUID(i, i), i);
+        store.save(state);
+        assertEquals(1024, store.load().count(new UUID(1024, 1024)));
+        state.activeBackend = "x".repeat(4194304);
+        state.activeWorldId = UUID.randomUUID();
+        assertThrows(java.io.IOException.class, () -> store.save(state));
+        assertNull(store.load().activeBackend);
+    }
+
+    @Test
+    void mailboxAliasesAndInvalidIdsAreRejected() {
+        var first = new PluginConfig.Backend("a".repeat(64), "a/status.json");
+        var alias = new PluginConfig.Backend("b", "b/../a/status.json");
+        assertThrows(IllegalArgumentException.class, () -> new PluginConfig(java.util.Map.of("a", first, "b", alias), 5, 1));
+        assertThrows(IllegalArgumentException.class, () -> new PluginConfig.Backend("b", "a/other.json"));
+        assertThrows(IllegalArgumentException.class, () -> new PluginConfig.Backend("a".repeat(65), "a/status.json"));
+    }
+
+    @Test
     void corruptExistingStateFailsClosedInsteadOfForgettingWorlds() throws Exception {
         Path path = temporary.resolve("controller.json");
         Files.writeString(path, "{}");

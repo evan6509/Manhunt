@@ -21,6 +21,8 @@ import java.util.UUID;
 final class ManhuntState extends SavedData {
     static final int UPDATE_INTERVAL_TICKS = 20 * 60;
     static final Codec<ManhuntState> CODEC = RecordCodecBuilder.create(instance -> instance.group(
+            Codec.LONG.optionalFieldOf("sample_revision", 0L).forGetter(ManhuntState::sampleRevision),
+            Hunt.CODEC.optionalFieldOf("pending_linked_start").forGetter(state -> state.pendingStart),
             Hunt.CODEC.optionalFieldOf("hunt").forGetter(state -> state.hunt),
             Codec.BOOL.optionalFieldOf("locator_bar_before_hunt").forGetter(state -> state.locatorBarBeforeHunt),
             UUIDUtil.CODEC.optionalFieldOf("world_id").forGetter(state -> Optional.of(state.worldId)),
@@ -35,6 +37,7 @@ final class ManhuntState extends SavedData {
     private static final SavedDataType<ManhuntState> TYPE = new SavedDataType<>(
             Identifier.fromNamespaceAndPath("manhunt", "state"), ManhuntState::new, CODEC, null);
 
+    private Optional<Hunt> pendingStart;
     private Optional<Hunt> hunt;
     private Optional<Boolean> locatorBarBeforeHunt;
     private UUID worldId;
@@ -49,14 +52,17 @@ final class ManhuntState extends SavedData {
     private int ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
 
     ManhuntState() {
-        this(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), List.of(), List.of());
+        this(0L, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), List.of(), List.of());
     }
 
-    private ManhuntState(Optional<Hunt> hunt, Optional<Boolean> locatorBarBeforeHunt,
+    private ManhuntState(long sampleRevision, Optional<Hunt> pendingStart, Optional<Hunt> hunt, Optional<Boolean> locatorBarBeforeHunt,
                          Optional<UUID> worldId, Optional<Completion> completedRun, boolean linkedTransferPending,
                          Optional<String> linkedDeathGeneration, List<UUID> excludedDragonDefeats,
                          List<UUID> pendingHunterRespawns) {
-        this.hunt = hunt;
+        this.pendingStart = pendingStart;
+        // Older network saves stored the revision at the top level.
+        this.hunt = hunt.map(h -> h.snapshot() >= sampleRevision ? h :
+                new Hunt(h.runnerId(), h.runnerName(), h.lastKnown(), h.runId(), sampleRevision));
         this.locatorBarBeforeHunt = hunt.isPresent() ? locatorBarBeforeHunt : Optional.empty();
         this.worldId = worldId.orElseGet(UUID::randomUUID);
         this.completedRun = hunt.isEmpty() ? completedRun : Optional.empty();
@@ -121,6 +127,7 @@ final class ManhuntState extends SavedData {
     }
 
     void restoreNetworkCheckpoint(ManhuntState saved) {
+        pendingStart = saved.pendingStart;
         worldId = saved.worldId;
         // A successful native shutdown may follow a failed checkpoint write.
         if (hunt.isPresent() && saved.hunt.isPresent() && hunt.get().runId().equals(saved.hunt.get().runId())) {
@@ -148,17 +155,37 @@ final class ManhuntState extends SavedData {
         return hunt.map(active -> active.runnerId().equals(player.getUUID())).orElse(false);
     }
 
+    long sampleRevision() { return hunt.map(Hunt::snapshot).orElse(0L); }
+
+    Optional<Hunt> pendingStart() { return pendingStart; }
+
+    void prepareStart(ServerPlayer runner, UUID runId) {
+        pendingStart = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), runId, 0));
+        setDirty();
+    }
+
+    void cancelStart() {
+        pendingStart = Optional.empty();
+        setDirty();
+    }
+
     void start(ServerPlayer runner) {
         start(runner, UUID.randomUUID());
     }
 
     void start(ServerPlayer runner, UUID runId) {
+        prepareStart(runner, runId);
+        activateStart(runner.level().getServer());
+    }
+
+    void activateStart(MinecraftServer server) {
         excludedDragonDefeats.clear();
-        hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner), runId, 0));
+        hunt = Optional.of(pendingStart.orElseThrow());
+        cancelStart();
         completedRun = Optional.empty();
         locatorBarBeforeHunt = Optional.empty();
         ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
-        disableLocatorBar(runner.level().getServer());
+        disableLocatorBar(server);
         setDirty();
     }
 
@@ -204,7 +231,10 @@ final class ManhuntState extends SavedData {
         ticksUntilUpdate = UPDATE_INTERVAL_TICKS;
         if (runner != null && runner.isAlive() && isRunner(runner)) {
             Hunt active = hunt.orElseThrow();
-            hunt = Optional.of(new Hunt(runner.getUUID(), runner.getGameProfile().name(), positionOf(runner),
+            var position = positionOf(runner);
+            var name = runner.getGameProfile().name();
+            if (active.lastKnown().equals(position) && active.runnerName().equals(name)) return true;
+            hunt = Optional.of(new Hunt(runner.getUUID(), name, position,
                     active.runId(), Math.incrementExact(active.snapshot())));
             setDirty();
         }

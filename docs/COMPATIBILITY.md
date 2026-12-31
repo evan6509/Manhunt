@@ -5,6 +5,41 @@ one exact Minecraft version in `fabric.mod.json`. The default build and Docker
 backends use 26.2. The Velocity plugin retains its `+mc26.2` filename and
 network protocol.
 
+## Historical modifier selection checks on 2026-12-25
+
+With Linked Hardcore, Shared Vitals, Death Swap and Manhunt installed together,
+Minecraft 26.2 and 26.3 passed 25 GameTests with Manhunt selected and 3 with
+no modifier selected. Counts include the built-in smoke test. The inactive
+suite also exercised a standby assignment refresh before a simulated join.
+The single-modifier linked suite passed 25 tests per target, and each
+standalone suite passed 34.
+
+| Minecraft | Combined test Loader | Selector-enabled Linked Hardcore JAR SHA-256 |
+| --- | --- | --- |
+| 26.2 | 0.19.3 | `60c90efe42ae684707b7942d6800382632fec0cb59012b4ad7ed9d976b08be96` |
+| 26.3 | 0.19.5 | `5ef2026e1bc4459d37407620f7d11e6ae312b07d079614c730e75df5c8f4259c` |
+
+The combined 26.3 server requires Loader 0.19.5 or later for Shared Vitals.
+These local tests use embedded connections and disposable worlds. They do
+not verify live proxy commands, player transfers or backend rotation.
+
+## Earlier Linked Hardcore victory support verified on 2026-12-25
+
+Disposable Java 25 servers passed all 25 linked GameTests on each target,
+including the built-in `minecraft:always_pass`. The tests used separate
+Linked Hardcore 0.1.0 builds with the victory API. These earlier tests used protocol 4. Current
+installations require [protocol 5](LINKED_HARDCORE.md). Older death-only builds share the same version label.
+
+| Minecraft | Tested companion SHA-256 |
+| --- | --- |
+| 26.2 | `6dc85e23daf89c6bee5fd18fb8e41c10f59e32cfde9749ded73ee17391973d03` |
+| 26.3 | `19a404667bac9a548cf791849552b1cd2d85043d4051f46a439d8fe3ad4920a5` |
+
+Both standalone suites passed all 34 tests. The Fabric and Velocity JAR
+checks, 22 Velocity tests and 23 Docker controller tests passed. The linked
+fixtures exercise embedded player connections and simulated world replacement.
+Live proxy transfers and repeated backend resets remain unverified.
+
 ## Release inputs checked on 2026-12-27
 
 [Mojang's version manifest](https://piston-meta.mojang.com/mc/game/version_manifest_v2.json)
@@ -36,7 +71,9 @@ tested Loader minimum and numeric Fabric API minimum for each exact target.
   targets share the 26.3 implementation with `Prediction.SERVER_ONLY`.
 - Starting with 26.4, Minecraft converts permission predicates when building
   the command tree. Both operator commands use `Commands.hasPermission` with
-  the same `COMMANDS_GAMEMASTER` requirement on all versions.
+  the same `COMMANDS_GAMEMASTER` requirement on all versions. The command
+  root uses a registered permission check that reads the current modifier
+  each time, so a standby can activate without rebuilding the command tree.
 - GameTests use the server's Brigadier dispatcher on 26.2 and 26.3. The 26.4
   and 26.4.1 tests use `ParseBox` and execute the resulting context chain.
   This preserves command results and exceptions for the permission and
@@ -48,6 +85,13 @@ See the [build instructions](../README.md#build-and-verify) and
 [release checks](RELEASES.md). Run the default clean first, then build the
 other targets sequentially with a separate Gradle project cache per version.
 
+The active and inactive companion suites run in separate fresh directories.
+For the compatible companion revision, see [Linked Hardcore](LINKED_HARDCORE.md).
+The inactive suite adds `-PinactiveManhunt` and writes `gametest-inactive-results.xml`.
+
+## Historical four-target port checks before protocol 5
+
+These results describe the earlier port and its death-only companion.
 Local checks used OpenJDK 25.0.5.1, `MANHUNT_VERSION=1.0.1` as a test version
 and separate temporary worlds. Each row includes `minecraft:always_pass` in
 both GameTest counts. The last column identifies the exact Linked Hardcore

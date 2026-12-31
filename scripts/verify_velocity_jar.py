@@ -34,9 +34,10 @@ def verify(directory, version=None, companion_jars=()):
         if metadata.get("main") != MAIN_CLASS:
             raise ValueError("Velocity plugin entrypoint does not match this build")
         names = set(jar.namelist())
-        expected = {"LICENSE", MAIN_CLASS.replace(".", "/") + ".class", SHARED_CLASS}
+        expected = {"LICENSE", MAIN_CLASS.replace(".", "/") + ".class", SHARED_CLASS,
+                    "com/evanchubbuck/manhunt/network/RunnerSelection.class"}
         expected.update(f"com/evanchubbuck/manhunt/velocity/{name}.class" for name in (
-            "RotationCoordinator", "RunnerSelection", "PluginConfig", "PluginConfig$Backend",
+            "RotationCoordinator", "PluginConfig", "PluginConfig$Backend",
             "ControllerStore", "ControllerStore$State", "ControllerStore$RetiredWorld", "ControllerStore$Transition"))
         expected.update(f"com/evanchubbuck/manhunt/network/NetworkFiles${name}.class" for name in (
             "Phase", "Reservation", "ResetRequest", "StartRequest", "Status"))

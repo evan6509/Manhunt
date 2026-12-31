@@ -15,23 +15,46 @@ import java.util.Optional;
 final class TrackingCompass {
     private static final String MARKER = "manhunt_compass";
 
+    private static final net.minecraft.nbt.CompoundTag MARKED = new net.minecraft.nbt.CompoundTag();
+    static { MARKED.putBoolean(MARKER, true); }
+
+    private record RunnerStamp(String name, net.minecraft.nbt.CompoundTag tag) {}
+    private static volatile RunnerStamp lastRunner;
+
+    private static net.minecraft.nbt.CompoundTag runnerTag(String name) {
+        var stamp = lastRunner;
+        if (stamp == null || !stamp.name.equals(name)) {
+            var tag = new net.minecraft.nbt.CompoundTag();
+            tag.putString("manhunt_runner", name);
+            lastRunner = stamp = new RunnerStamp(name, tag);
+        }
+        return stamp.tag;
+    }
+
     private TrackingCompass() {}
 
     static boolean isTracking(ItemStack stack) {
-        return stack.is(Items.COMPASS)
+        return (stack.is(Items.COMPASS) || stack.is(Items.RECOVERY_COMPASS))
                 && stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY)
-                .copyTag().getBooleanOr(MARKER, false);
+                .matchedBy(MARKED);
     }
 
     static ItemStack create(ManhuntState.Hunt hunt) {
-        ItemStack compass = new ItemStack(Items.COMPASS);
+        // Recovery compasses are not vanilla crafting or trade inputs. Use
+        // the regular compass model so the lodestone component drives the needle.
+        ItemStack compass = new ItemStack(Items.RECOVERY_COMPASS);
+        compass.set(DataComponents.ITEM_MODEL, new ItemStack(Items.COMPASS).get(DataComponents.ITEM_MODEL));
         CustomData.update(DataComponents.CUSTOM_DATA, compass, tag -> tag.putBoolean(MARKER, true));
         update(compass, hunt);
         return compass;
     }
 
-    static void update(ItemStack compass, ManhuntState.Hunt hunt) {
+    static boolean update(ItemStack compass, ManhuntState.Hunt hunt) {
         var target = hunt.lastKnown();
+        var tracker = compass.get(DataComponents.LODESTONE_TRACKER);
+        if (tracker != null && !tracker.tracked() && target.equals(tracker.target().orElse(null))
+                && compass.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).matchedBy(runnerTag(hunt.runnerName()))) return false;
+        CustomData.update(DataComponents.CUSTOM_DATA, compass, tag -> tag.putString("manhunt_runner", hunt.runnerName()));
         var pos = target.pos();
         compass.set(DataComponents.CUSTOM_NAME, Component.literal("Manhunt Compass")
                 .withStyle(ChatFormatting.GOLD));
@@ -45,15 +68,11 @@ final class TrackingCompass {
                         .withStyle(ChatFormatting.GRAY),
                 Component.literal("Updates every 60 seconds").withStyle(ChatFormatting.DARK_GRAY)
         )));
+        return true;
     }
 
     static void deactivate(ItemStack compass) {
         compass.remove(DataComponents.LODESTONE_TRACKER);
-        compass.remove(DataComponents.CUSTOM_NAME);
-        compass.remove(DataComponents.LORE);
-        CustomData.update(DataComponents.CUSTOM_DATA, compass, tag -> tag.remove(MARKER));
-        if (compass.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).isEmpty()) {
-            compass.remove(DataComponents.CUSTOM_DATA);
-        }
+        compass.setCount(0);
     }
 }

@@ -12,12 +12,13 @@ import java.util.Map;
 public record PluginConfig(Map<String, Backend> backendServers, int staleSeconds, int pollSeconds) {
     public record Backend(String serverId, String statusFile) {
         public Backend {
-            if (serverId == null || !serverId.matches("[a-z][a-z0-9-]{0,63}")
-                    || statusFile == null || statusFile.isBlank()) {
+            if (!com.evanchubbuck.manhunt.network.NetworkFiles.validServerId(serverId)
+                    || statusFile == null || statusFile.isBlank()
+                    || !Path.of("status.json").equals(Path.of(statusFile).getFileName())) {
                 throw new IllegalArgumentException("Each backend requires serverId and statusFile");
             }
         }
-        public Path statusPath() { return Path.of(statusFile).toAbsolutePath(); }
+        public Path statusPath() { return Path.of(statusFile).toAbsolutePath().normalize(); }
         public Path controlFile(String name) { return statusPath().getParent().resolve(name); }
     }
 
@@ -30,7 +31,7 @@ public record PluginConfig(Map<String, Backend> backendServers, int staleSeconds
         var paths = new HashSet<Path>();
         for (var entry : backendServers.entrySet()) {
             if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null
-                    || !ids.add(entry.getValue().serverId()) || !paths.add(entry.getValue().statusPath())) {
+                    || !ids.add(entry.getValue().serverId()) || !paths.add(entry.getValue().statusPath().getParent())) {
                 throw new IllegalArgumentException("Backend names, IDs, and status files must be unique");
             }
         }

@@ -22,6 +22,8 @@ REQUIRED_FILES = {
     "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
     "velocity-plugin/build.gradle", "docker/entrypoint.sh", "docker/controller.py",
     "docs/DOCKER.md",
+    "src/main/java/com/evanchubbuck/manhunt/LinkedRotation.java",
+    "shared/src/main/java/com/evanchubbuck/manhunt/network/RunnerSelection.java",
     "src/main/resources/fabric.mod.json",
     "src/main/java/com/evanchubbuck/manhunt/ManhuntMod.java",
     "src/26.2/java/com/evanchubbuck/manhunt/MinecraftCompat.java",

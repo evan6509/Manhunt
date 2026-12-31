@@ -119,8 +119,9 @@ def verify_completed_world(world: Path, status: dict) -> None:
         raise UnsafeReset("missing world checkpoint")
     require_schema(checkpoint)
     state = checkpoint.get("state")
-    if not isinstance(state, dict) or "hunt" in state or state.get("linked_transfer_pending", False) is not False:
-        raise UnsafeReset("checkpoint is not a completed Manhunt world")
+    if (not isinstance(state, dict) or "hunt" in state or "pending_linked_start" in state
+            or state.get("linked_transfer_pending", False) is not False):
+        raise UnsafeReset("world is not terminal")
     run = state.get("completed_run")
     if (not isinstance(run, dict) or checkpoint_uuid(state.get("world_id")) != status["worldId"]
             or checkpoint_uuid(run.get("run_id")) != status["runId"]
@@ -131,7 +132,7 @@ def verify_completed_world(world: Path, status: dict) -> None:
 
 class ResetController:
     def __init__(self, shared_dir: Path, server_id: str, clock=time.time):
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", server_id) or server_id == "try":
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", server_id) or server_id == "try":
             raise UnsafeReset("invalid SERVER_ID")
         self.server_id = server_id
         self.clock = clock
@@ -265,6 +266,10 @@ class ResetController:
         return self.finish(transaction, process_alive=False)
 
 
+BACKEND_PROPERTIES = {"online-mode": "false", "server-port": "25565", "pause-when-empty-seconds": "0",
+                      "server-ip": "", "level-name": "world", "enforce-secure-profile": "false"}
+
+
 def update_properties(data_dir: Path, updates: dict[str, str]) -> None:
     path = safe_child(data_dir, "server.properties")
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -288,9 +293,7 @@ def update_properties(data_dir: Path, updates: dict[str, str]) -> None:
 
 def configure_backend(data_dir: Path) -> None:
     # A paused empty standby cannot publish the heartbeat needed to route its first player.
-    update_properties(data_dir, {"online-mode": "false", "server-port": "25565",
-                                 "server-ip": "", "level-name": "world",
-                                 "enforce-secure-profile": "false", "pause-when-empty-seconds": "0"})
+    update_properties(data_dir, BACKEND_PROPERTIES)
 
 
 def copy_install(install_dir: Path, data_dir: Path) -> None:
