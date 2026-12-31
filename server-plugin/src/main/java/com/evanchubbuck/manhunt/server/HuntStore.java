@@ -12,12 +12,15 @@ import java.util.UUID;
 record HuntStore(Path file) {
     record State(Hunt hunt, Map<UUID, Boolean> previous) {}
 
-    private Path terminal() { return file.resolveSibling(file.getFileName() + ".finished"); }
+    private Path completionFile() {
+        return file.resolveSibling(file.getFileName() + ".ended");
+    }
 
-    // Independent, run-scoped evidence survives a failed replacement of the main file.
-    void markFinished(UUID run) throws IOException {
-        Files.writeString(terminal(), run.toString(), java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING, java.nio.file.StandardOpenOption.SYNC);
+    // If replacing the main save fails, a run-scoped receipt can still protect a restart.
+    void recordCompletion(UUID run) throws IOException {
+        Properties receipt = new Properties();
+        receipt.setProperty("run", run.toString());
+        replace(completionFile(), receipt);
     }
 
     State load() throws IOException {
@@ -37,8 +40,16 @@ record HuntStore(Path file) {
                     Integer.parseInt(required(data, "x")), Integer.parseInt(required(data, "y")),
                     Integer.parseInt(required(data, "z")));
             if (!rules.containsKey(hunt.world())) throw new IOException("Missing original locator rule");
-            if (!Files.notExists(terminal()) && hunt.run().equals(UUID.fromString(Files.readString(terminal())))) {
+            Path terminal = file.resolveSibling(file.getFileName() + ".finished");
+            if (!Files.notExists(terminal) && hunt.run().equals(UUID.fromString(Files.readString(terminal)))) {
                 return new State(null, rules);
+            }
+            if (!Files.notExists(completionFile())) {
+                Properties receipt = new Properties();
+                try (var input = Files.newInputStream(completionFile())) {
+                    receipt.load(input);
+                }
+                if (hunt.run().equals(UUID.fromString(required(receipt, "run")))) return new State(null, rules);
             }
             return new State(hunt, rules);
         } catch (IllegalArgumentException malformed) {
@@ -74,6 +85,10 @@ record HuntStore(Path file) {
             data.setProperty("y", Integer.toString(hunt.y()));
             data.setProperty("z", Integer.toString(hunt.z()));
         }
+        replace(file, data);
+    }
+
+    private static void replace(Path file, Properties data) throws IOException {
         Files.createDirectories(file.getParent());
         Path temp = Files.createTempFile(file.getParent(), "manhunt-", ".tmp");
         try {

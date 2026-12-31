@@ -4,6 +4,7 @@ import com.evanchubbuck.manhunt.network.RunnerSelection;
 import com.evanchubbuck.manhunt.network.NetworkFiles;
 import com.evanchubbuck.manhunt.network.NetworkFiles.Phase;
 import com.evanchubbuck.manhunt.network.NetworkFiles.Status;
+import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
@@ -13,6 +14,7 @@ import org.slf4j.Logger;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +48,13 @@ final class RotationCoordinator {
     private long deadline;
     private int outstanding;
     private boolean failed;
+    // A connection can be allowed before completion but land after the last transfer.
+    // Track sessions by identity so an old disconnect cannot erase a new login.
+    private final Map<Player, Routing> admissions = new IdentityHashMap<>();
+    private record Session(UUID player, Routing target) {}
+    // Guard both collections together. A successful source login must fence reset
+    // from admission until the journal worker has taken responsibility for it.
+    private final List<Session> connectedSessions = new ArrayList<>();
     private boolean connecting;
     private boolean halted;
     private long lastNotice;
@@ -92,6 +101,13 @@ final class RotationCoordinator {
             establishActiveWorld();
             acknowledgeAutomaticStart();
             detectCompletion();
+            synchronized (admissions) {
+                for (Player player : new ArrayList<>(admissions.keySet())) {
+                    if (!player.isActive()) disconnected(player);
+                }
+            }
+            drainSessions();
+            if (halted) return;
             advanceRotation();
             requestSafeResets();
             publishRouting();
@@ -218,13 +234,23 @@ final class RotationCoordinator {
                 NetworkFiles.writeAtomic(reservationPath, expected);
             }
         }
+        // Recheck actual occupancy before the first automatic start, even if an
+        // earlier evacuation finished just before the connection became visible.
+        if (transition.moved && transition.selectedRunner == null && !serverEmpty(transition.sourceBackend)) {
+            resumeEvacuation(transition);
+            rememberParticipants(transition, List.copyOf(proxy.getAllPlayers()));
+            store.save(state);
+        }
         if (!transition.moved) {
             if (destination.phase() != Phase.READY) throw new IOException("Reserved destination is no longer a fresh world");
             publishRouting(); // ServerPreConnect can fire during connect().
             if (!connecting) beginConnections(transition);
+            else reconcileArrivals(transition, List.of());
             return;
         }
         if (destination.phase() != Phase.READY) return;
+        Status source = current(transition.sourceBackend, transition.sourceWorldId);
+        if (source != null && source.playerCount() != 0) return;
         List<Player> arrived = proxy.getServer(transition.destinationBackend)
                 .map(server -> List.copyOf(server.getPlayersConnected())).orElse(List.of());
         if (arrived.size() < 2) {
@@ -244,6 +270,12 @@ final class RotationCoordinator {
         NetworkFiles.writeAtomic(config.backendServers().get(transition.destinationBackend).controlFile("start.request.json"),
                 new NetworkFiles.StartRequest(NetworkFiles.SCHEMA, transition.destinationWorldId,
                         transition.nextRunId, transition.selectedRunner));
+    }
+
+    private void resumeEvacuation(ControllerStore.Transition transition) {
+        transition.moved = false;
+        state.activeBackend = transition.sourceBackend;
+        state.activeWorldId = transition.sourceWorldId;
     }
 
     private boolean rememberParticipants(ControllerStore.Transition transition, List<Player> players) {
@@ -291,6 +323,10 @@ final class RotationCoordinator {
 
     private void enqueue(Arrival arrival) {
         arrivals.add(arrival);
+        scheduleDrain();
+    }
+
+    private void scheduleDrain() {
         if (queued.compareAndSet(false, true) && !writer.isShutdown()) {
             writer.schedule(() -> {
                 queued.set(false);
@@ -300,6 +336,13 @@ final class RotationCoordinator {
     }
 
     synchronized void drain() {
+        if (halted) return;
+        try {
+            drainSessions();
+        } catch (IOException | RuntimeException exception) {
+            halt(exception);
+            return;
+        }
         var successful = new ArrayList<UUID>();
         for (Arrival result; (result = arrivals.poll()) != null;) {
             if (halted || !connecting || result.attempt != attempt) continue;
@@ -362,7 +405,7 @@ final class RotationCoordinator {
     private synchronized void finishConnections(ControllerStore.Transition transition, boolean success, List<UUID> successful) {
         connecting = false;
         if (halted || state.transition != transition || transition.moved) return;
-        // New joins are routed to the reserved destination, so this emptiness test remains meaningful.
+        // An allowed but unfinished source admission also prevents evacuation.
         boolean sourcesEmpty = config.backendServers().keySet().stream()
                 .filter(name -> !name.equals(transition.destinationBackend)).allMatch(this::serverEmpty);
         try {
@@ -409,6 +452,87 @@ final class RotationCoordinator {
         if (changed) store.save(state);
     }
 
+    void admit(ServerPreConnectEvent event) {
+        Player player = event.getPlayer();
+        if (!player.isActive()) {
+            disconnected(player);
+            event.setResult(ServerPreConnectEvent.ServerResult.denied());
+            return;
+        }
+        if (!event.getResult().isAllowed()) return;
+        synchronized (admissions) {
+            var view = routing;
+            var destination = route(view);
+            if (destination.isEmpty()) {
+                event.setResult(ServerPreConnectEvent.ServerResult.denied());
+                return;
+            }
+            RegisteredServer target = destination.get();
+            // On a kick redirect the previous server may already have been detached.
+            if (player.getCurrentServer().filter(connection -> target.equals(connection.getServer())).isEmpty()) {
+                admissions.put(player, view);
+            }
+            event.setResult(ServerPreConnectEvent.ServerResult.allowed(target));
+        }
+    }
+
+    void rejected(Player player, RegisteredServer attempted) {
+        synchronized (admissions) {
+            var target = admissions.get(player);
+            if (target != null && attempted.getServerInfo().getName().equals(target.name)) admissions.remove(player);
+        }
+    }
+
+    void disconnected(Player player) {
+        synchronized (admissions) {
+            // A successful login can disconnect before the post-connect handler runs.
+            if (!admissions.containsKey(player)) return;
+            player.getCurrentServer().ifPresent(connection -> connected(player, connection.getServer()));
+            admissions.remove(player);
+        }
+    }
+
+    void connected(Player player, RegisteredServer server) {
+        synchronized (admissions) {
+            var target = admissions.get(player);
+            if (target == null || proxy.getServer(target.name).filter(server::equals).isEmpty()) return;
+            admissions.remove(player);
+            connectedSessions.add(new Session(player.getUniqueId(), target));
+            scheduleDrain();
+        }
+    }
+
+    private void drainSessions() throws IOException {
+        List<Session> sessions;
+        synchronized (admissions) {
+            if (connectedSessions.isEmpty()) return;
+            sessions = List.copyOf(connectedSessions);
+            connectedSessions.clear();
+        }
+        var transition = state.transition;
+        if (transition == null) return;
+        var successful = new java.util.LinkedHashSet<UUID>();
+        boolean sourceChanged = false;
+        for (var session : sessions) {
+            var target = session.target;
+            var id = session.player;
+            if (target.name.equals(transition.destinationBackend)
+                    && target.status.worldId().equals(transition.destinationWorldId)) {
+                if (transition.requiredParticipants.contains(id)) successful.add(id);
+            } else if (target.name.equals(transition.sourceBackend)
+                    && target.status.worldId().equals(transition.sourceWorldId) && transition.selectedRunner == null) {
+                if (transition.moved) resumeEvacuation(transition);
+                transition.requiredParticipants.add(id);
+                transition.confirmedArrivals.remove(id);
+                transition.unverifiedArrivals.remove(id);
+                successful.remove(id);
+                sourceChanged = true;
+            }
+        }
+        if (sourceChanged) store.save(state);
+        if (!successful.isEmpty()) reconcileArrivals(transition, List.copyOf(successful));
+    }
+
     private void publishRouting() {
         var transition = state.transition;
         String name = transition == null ? state.activeBackend : transition.destinationBackend;
@@ -420,7 +544,10 @@ final class RotationCoordinator {
     }
 
     Optional<RegisteredServer> route() {
-        var view = routing;
+        return route(routing);
+    }
+
+    private Optional<RegisteredServer> route(Routing view) {
         return view != null && NetworkFiles.isFresh(view.status, clock.getAsLong(), config.staleSeconds())
                 ? proxy.getServer(view.name) : Optional.empty();
     }
@@ -442,6 +569,10 @@ final class RotationCoordinator {
 
     private boolean serverEmpty(String name) {
         // Missing configured server registrations are errors, not proof of evacuation.
+        synchronized (admissions) {
+            if (admissions.values().stream().anyMatch(view -> name.equals(view.name))
+                    || connectedSessions.stream().anyMatch(session -> name.equals(session.target.name))) return false;
+        }
         return proxy.getServer(name).map(server -> server.getPlayersConnected().isEmpty()).orElse(false);
     }
 

@@ -41,7 +41,19 @@ A busy history lock defers auto-start or recovery to a later tick. Operators
 can retry a rejected manual start after restoring access to the history file.
 Preserve the shared history directory across resets.
 
-## Death ordering and recovery
+## Companion compatibility
+
+The integration job builds a matching companion for each supported Minecraft
+version from [Linked Hardcore revision 15fe993](https://github.com/evan6509/linked-hardcore/commit/15fe993a2f4a23e8a8347a4fea8a623b3c941ad4).
+A matching Minecraft version alone does not guarantee compatibility. Manhunt
+rejects older companions that lack the durable death and victory methods at startup.
+
+Manhunt saves a suppressed hunter death with the world. If an operator stops
+the hunt while a hunter is on the death screen, the hunter can still respawn
+into survival. A pending world transfer, including a dragon victory, keeps
+respawned players in spectator mode on the source.
+
+## Ordering and recovery
 
 1. Either death listener may run first. Before changing the hunt, Manhunt calls
    `LinkedHardcoreMod.preparePlayerDeath(runnerUuid)`.
@@ -61,7 +73,7 @@ Preserve the shared history directory across resets.
    duplicates ACK without counting twice or starting another handoff. After commit,
    source cleanup/reset identity and generation checks prevent changing a newer run.
 6. Only `WORLD_ACK` matching the deceased UUID and current generation atomically
-   removes the backend event. Legacy/unrelated ACKs cannot clear it. Reports for
+   ends retries while retaining the terminal identity. Legacy/unrelated ACKs cannot clear it. Reports for
    retired generations remain quarantined and cannot be replayed into a new world.
 
 The event identity intentionally uses the existing world-scoped protocol: one

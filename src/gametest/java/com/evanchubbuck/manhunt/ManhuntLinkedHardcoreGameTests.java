@@ -19,6 +19,33 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Invoked only by -PlinkedHardcoreJar, against the actual transformed companion classes. */
 public final class ManhuntLinkedHardcoreGameTests {
+    public static class PartialCompanion {
+        public static String currentDeathGeneration() { throw new AssertionError("Validation must not call the API"); }
+    }
+
+    public static final class DeathOnlyCompanion extends PartialCompanion {
+        public static String preparePlayerDeath(UUID player) { throw new AssertionError("Never enqueue a probe death"); }
+    }
+
+    public static final class IncorrectCompanion extends PartialCompanion {
+        public static String prepareRunCompletion(UUID player, String reason) { throw new AssertionError("Never enqueue a probe victory"); }
+        public static void preparePlayerDeath(UUID player) { throw new AssertionError("Never enqueue a probe death"); }
+    }
+
+    @GameTest
+    public void incompatibleCompanionFailsBeforePreparingAnyDeath(GameTestHelper helper) throws Exception {
+        for (var type : java.util.List.of(Object.class, PartialCompanion.class, DeathOnlyCompanion.class, IncorrectCompanion.class)) {
+            try {
+                LinkedHardcoreCompat.validateCompanionApi(type);
+                throw helper.assertionException("Accepted an incompatible death outbox");
+            } catch (IllegalStateException expected) {
+                helper.assertTrue(expected.getCause() instanceof NoSuchMethodException, "Missing contract is diagnosed");
+            }
+        }
+        LinkedHardcoreCompat.validateCompanionApi(Class.forName("dev.linkedhardcore.fabric.LinkedHardcoreMod"));
+        helper.succeed();
+    }
+
     @GameTest
     public void crashAfterLatchBeforeFirstCompanionSendRecoversDeath(GameTestHelper helper) throws Exception {
         crashRecovery(helper, false);
@@ -205,6 +232,56 @@ public final class ManhuntLinkedHardcoreGameTests {
                 helper.assertValueEqual(hunter.gameMode(), outcome.equals("stopped") ? GameType.SURVIVAL : GameType.SPECTATOR,
                         "Queued respawn must respect " + outcome);
             }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void hunterWaitingAtDeathScreenSurvivesLocalCompletion(GameTestHelper helper) throws Exception {
+        for (String outcome : java.util.List.of("stopped", "runner_won", "linked_transfer")) {
+            try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+                var runner = f.player();
+                var hunter = f.player();
+                ManhuntService.start(f.server, runner);
+                hunter.hurtServer(helper.getLevel(), hunter.damageSources().generic(), Float.MAX_VALUE);
+                helper.assertFalse(hunter.isAlive(), "Hunter reaches the death screen");
+                helper.assertValueEqual(f.deathFrames(), 0, "No hunter death report");
+                ManhuntService.finish(f.server, outcome);
+                if (!outcome.equals("linked_transfer")) {
+                    // A clean restart can also occur while a hunter is still on the death screen.
+                    var saved = ManhuntState.CODEC.encodeStart(JsonOps.INSTANCE, f.state).getOrThrow();
+                    LinkedHardcoreCompat.onServerStopped(f.server);
+                    f.state.restoreNetworkCheckpoint(ManhuntState.CODEC.parse(JsonOps.INSTANCE, saved).getOrThrow());
+                }
+                hunter = f.respawn(hunter);
+                hunter.setGameMode(GameType.SPECTATOR);
+                ManhuntService.tick(f.server);
+                // A dragon victory now requests a transfer, just like a remote termination.
+                boolean transferring = !outcome.equals("stopped");
+                helper.assertValueEqual(f.state.linkedTransferPending(), transferring, "Transfer latch for " + outcome);
+                helper.assertValueEqual(hunter.isSpectator(), transferring,
+                        "Only a transferring source stays closed after " + outcome);
+                if (!transferring) {
+                    ServerPlayerEvents.AFTER_RESPAWN.invoker().afterRespawn(hunter, hunter, false);
+                    hunter.setGameMode(GameType.SPECTATOR);
+                    ManhuntService.tick(f.server);
+                    helper.assertTrue(hunter.isSpectator(), "Eligibility is consumed only once");
+                }
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void queuedRepairCannotReopenATransferringSource(GameTestHelper helper) {
+        try (var f = new ManhuntGameTests.Fixture(helper, true)) {
+            var runner = f.player();
+            var hunter = f.player();
+            ManhuntService.start(f.server, runner);
+            ServerPlayerEvents.AFTER_RESPAWN.invoker().afterRespawn(hunter, hunter, false);
+            LinkedHardcoreCompat.prepareTransfer(f.server);
+            ManhuntService.tick(f.server);
+            helper.assertTrue(hunter.isSpectator(), "Pending transfer takes priority over queued respawn repair");
         }
         helper.succeed();
     }

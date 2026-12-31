@@ -2,13 +2,13 @@
 
 from pathlib import Path
 import json
-import struct
-import uuid
 import os
+import struct
 import tempfile
 import subprocess
 import sys
 import unittest
+import uuid
 from unittest.mock import patch
 
 import controller
@@ -21,6 +21,10 @@ OTHER_RUN = "44444444-4444-4444-8444-444444444444"
 BOOT = "55555555-5555-4555-8555-555555555555"
 RUNNER = "66666666-6666-4666-8666-666666666666"
 NOW = 1_800_000_000
+
+
+def encoded(identity):
+    return list(struct.unpack(">4i", uuid.UUID(identity).bytes))
 
 
 class ResetFixtures(unittest.TestCase):
@@ -44,13 +48,14 @@ class ResetFixtures(unittest.TestCase):
                        "bootId": BOOT, "phase": "RESETTING", "runId": RUN,
                        "runnerId": RUNNER, "runnerName": "Runner", "outcome": "RUNNER_DIED",
                        "playerCount": 0, "updatedAt": NOW * 1000}
-
         self.checkpoint = self.world / "manhunt-network.json"
-        words = lambda value: list(struct.unpack(">4i", uuid.UUID(value).bytes))
-        self.state = {"world_id": words(WORLD), "completed_run": {
-            "run_id": words(RUN), "runner_id": words(RUNNER),
-            "runner_name": "Runner", "outcome": "RUNNER_DIED"}}
-        self.checkpoint.write_text(json.dumps({"schemaVersion": 1, "state": self.state}))
+        self.completion = {"run_id": encoded(RUN), "runner_id": encoded(RUNNER),
+                           "runner_name": "Runner", "outcome": "RUNNER_DIED"}
+        self.state = {"world_id": encoded(WORLD), "completed_run": self.completion}
+        self.write_checkpoint()
+
+    def write_checkpoint(self, **changes):
+        self.checkpoint.write_text(json.dumps({"schemaVersion": 1, "state": self.state | changes}))
 
     def test_boot_checks_actual_world_even_after_prepare(self):
         for journal in (False, True):
@@ -109,6 +114,66 @@ class ResetFixtures(unittest.TestCase):
         self.assertFalse(self.backend.recover(process_alive=False))
         self.assert_preserved()
 
+    def test_restored_world_blocks_boot_reset_with_or_without_journal(self):
+        for journal in (False, True):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as folder:
+                backend = controller.ResetController(Path(folder).resolve(), "a", clock=lambda: NOW)
+                world = backend.data_dir / "world"
+                world.mkdir()
+                checkpoint = world / self.checkpoint.name
+                checkpoint.write_bytes(self.checkpoint.read_bytes())
+                backend.request_file.write_text(json.dumps(self.request))
+                backend.status_file.write_text(json.dumps(self.status))
+                if journal:
+                    backend.prepare()
+                restored = json.loads(checkpoint.read_text())
+                restored["state"]["world_id"] = encoded(OTHER_WORLD)
+                checkpoint.write_text(json.dumps(restored))
+                with self.assertRaises(controller.UnsafeReset):
+                    backend.recover(process_alive=False)
+                self.assertEqual(json.loads(checkpoint.read_text()), restored)
+                self.assertEqual(backend.journal_file.exists(), journal)
+                self.assertTrue(backend.request_file.exists())
+                self.assertFalse((backend.data_dir / "archive" / ("world-" + WORLD)).exists())
+
+    def test_wrong_or_incomplete_world_checkpoint_cannot_authorize_shutdown(self):
+        self.write_mailbox()
+        for change in ({"world_id": encoded(OTHER_WORLD)}, {"hunt": {}}, {"completed_run": None},
+                       {"completed_run": self.completion | {"run_id": encoded(OTHER_RUN)}},
+                       {"world_id": [True, 0, 1, 2]}, {"world_id": [1 << 31, 0, 1, 2]},
+                       {"linked_transfer_pending": True}, {"pending_linked_start": {}}):
+            with self.subTest(change=change):
+                self.write_checkpoint(**change)
+                with self.assertRaises(controller.UnsafeReset):
+                    self.backend.prepare()
+                self.assertFalse(self.backend.journal_file.exists())
+                self.assert_preserved()
+        self.checkpoint.unlink()
+        with self.assertRaises(controller.UnsafeReset):
+            self.backend.prepare()
+        self.assert_preserved()
+
+    def test_checkpoint_rechecked_after_shutdown(self):
+        self.write_mailbox()
+        transaction = self.backend.prepare()
+        self.write_checkpoint(completed_run=self.completion | {"run_id": encoded(OTHER_RUN)})
+        with self.assertRaises(controller.UnsafeReset):
+            self.backend.finish(transaction, process_alive=False)
+        self.assertTrue(self.backend.journal_file.exists())
+        self.assert_preserved()
+
+    def test_managed_backend_never_pauses_when_empty(self):
+        path = self.backend.data_dir / "server.properties"
+        path.unlink()
+        controller.configure_backend(self.backend.data_dir)
+        self.assertIn("pause-when-empty-seconds=0", path.read_text().splitlines())
+        path.write_text("pause-when-empty-seconds=60\nmax-players=7\npause-when-empty-seconds 30\n")
+        controller.configure_backend(self.backend.data_dir)
+        controller.configure_backend(self.backend.data_dir)
+        self.assertEqual(1, path.read_text().count("pause-when-empty-seconds"))
+        self.assertIn("pause-when-empty-seconds=0", path.read_text().splitlines())
+        self.assertIn("max-players=7", path.read_text().splitlines())
+
     def test_request_without_ack_never_resets(self):
         self.backend.request_file.write_text(json.dumps(self.request))
         with self.assertRaises(controller.UnsafeReset):
@@ -156,13 +221,16 @@ class ResetFixtures(unittest.TestCase):
             self.backend.finish(transaction, process_alive=False)
         self.assert_preserved()
 
-    def test_new_boot_after_ack_blocks_archive(self):
+    def test_changed_boot_or_result_after_ack_blocks_archive(self):
         self.write_mailbox()
         transaction = self.backend.prepare()
-        self.backend.status_file.write_text(json.dumps(self.status | {"bootId": OTHER_WORLD}))
-        with self.assertRaises(controller.UnsafeReset):
-            self.backend.finish(transaction, process_alive=False)
-        self.assert_preserved()
+        for change in ({"bootId": OTHER_WORLD}, {"runnerId": OTHER_WORLD},
+                       {"runnerName": "Other"}, {"outcome": "stopped"}):
+            with self.subTest(change=change):
+                self.backend.status_file.write_text(json.dumps(self.status | change))
+                with self.assertRaises(controller.UnsafeReset):
+                    self.backend.finish(transaction, process_alive=False)
+                self.assert_preserved()
 
     def test_request_replaced_after_ack_blocks_archive(self):
         self.write_mailbox()

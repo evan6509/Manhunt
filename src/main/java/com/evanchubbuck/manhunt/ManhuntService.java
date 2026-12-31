@@ -135,7 +135,9 @@ final class ManhuntService {
         var state = ManhuntState.get(server);
         if (entity instanceof ServerPlayer player) {
             if (state.isRunner(player)) finish(server, "runner_died");
-            else if (LinkedHardcoreCompat.installed() && state.hunt().isEmpty() && !state.linkedTransferPending()) {
+            else if (LinkedHardcoreCompat.installed() && state.hunt().isPresent()) {
+                state.rememberHunterDeath(player.getUUID());
+            } else if (LinkedHardcoreCompat.installed() && !state.linkedTransferPending()) {
                 // Selector-aware companions defer all Manhunt deaths to us, including idle deaths.
                 LinkedHardcoreCompat.prepareDeathReport(player.getUUID());
                 LinkedHardcoreCompat.prepareTransfer(server);
@@ -177,7 +179,7 @@ final class ManhuntService {
         state.disableLocatorBar(server);
         // Also recognize the dragon's special DYING phase, which retains 1 HP during its final flight.
         for (var dragon : DRAGONS.getOrDefault(server, Set.of())) {
-            if (runnerDefeatedDragon(server, dragon)) return;
+            if (!dragon.isRemoved() && runnerDefeatedDragon(server, dragon)) return;
         }
         ServerPlayer runner = server.getPlayerList().getPlayer(active.get().runnerId());
         long previousRevision = state.sampleRevision();

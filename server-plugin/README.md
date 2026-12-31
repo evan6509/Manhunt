@@ -61,13 +61,16 @@ manual stops end the hunt in place.
   has its pending restoration applied when loaded again. The world also
   carries a marker with its original setting for crash recovery.
 - Keep `plugins/Manhunt/<primary-world-UUID>.properties` with the world backup.
-  Include the adjacent `.properties.finished` record in backups. It records
-  the finished run if replacing the active file fails. A pending completion
-  blocks new starts until storage recovers. Check the log and restore write
-  access before shutting down if a save fails. The plugin retries at shutdown.
+  Preserve any legacy `.properties.finished` receipt. The plugin retries
+  pending writes at shutdown.
   The plugin writes via an atomic file replacement. It resumes an active hunt
   and its last snapshot after restart, starting a new 1,200-tick interval.
   A malformed save disables the plugin and is preserved for recovery.
+- If saving a stop or win fails, the plugin reports the failure, blocks new
+  hunts and retries every 20 ticks. Preserve the matching `.properties.ended`
+  file with the save if present. This receipt prevents a completed run from
+  resuming if the main save could not be replaced. If both writes fail, keep
+  the server running and restore storage access so the retry can succeed.
 - On Folia the global scheduler owns state, the clock and game rules. Player
   work follows the entity scheduler, so samples and delivery can take extra
   ticks while a region is delayed or a player is moving between regions.

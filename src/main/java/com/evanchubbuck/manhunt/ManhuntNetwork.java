@@ -130,7 +130,7 @@ final class ManhuntNetwork {
 
     static void sampled(MinecraftServer server) {
         Bridge bridge = BRIDGES.get(server);
-        if (bridge != null && bridge.config.enabled()) bridge.writeStatus(server, false);
+        if (bridge != null && bridge.config.enabled()) bridge.writeStatus(server, true);
     }
 
     static void onPlayerReady(MinecraftServer server) {
