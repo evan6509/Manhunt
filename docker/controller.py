@@ -105,9 +105,34 @@ def require_schema(value: dict) -> None:
         raise UnsafeReset("unsupported mailbox schema")
 
 
+def checkpoint_uuid(value: object) -> str:
+    # Minecraft UUIDUtil.CODEC encodes four big-endian signed ints in JsonOps.
+    if not isinstance(value, list) or len(value) != 4 or any(
+            type(part) is not int or not -(1 << 31) <= part < (1 << 31) for part in value):
+        raise UnsafeReset("invalid checkpoint UUID")
+    return str(uuid.UUID(bytes=b"".join(part.to_bytes(4, "big", signed=True) for part in value)))
+
+
+def verify_completed_world(world: Path, status: dict) -> None:
+    checkpoint = read_json(safe_child(world, "manhunt-network.json"))
+    if checkpoint is None:
+        raise UnsafeReset("missing world checkpoint")
+    require_schema(checkpoint)
+    state = checkpoint.get("state")
+    if (not isinstance(state, dict) or "hunt" in state or "pending_linked_start" in state
+            or state.get("linked_transfer_pending", False) is not False):
+        raise UnsafeReset("world is not terminal")
+    run = state.get("completed_run")
+    if (not isinstance(run, dict) or checkpoint_uuid(state.get("world_id")) != status["worldId"]
+            or checkpoint_uuid(run.get("run_id")) != status["runId"]
+            or checkpoint_uuid(run.get("runner_id")) != status["runnerId"]
+            or run.get("runner_name") != status["runnerName"] or run.get("outcome") != status["outcome"]):
+        raise UnsafeReset("world checkpoint does not match reset acknowledgement")
+
+
 class ResetController:
     def __init__(self, shared_dir: Path, server_id: str, clock=time.time):
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", server_id) or server_id == "try":
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", server_id) or server_id == "try":
             raise UnsafeReset("invalid SERVER_ID")
         self.server_id = server_id
         self.clock = clock
@@ -161,6 +186,7 @@ class ResetController:
         archive = safe_child(archive_dir, "world-" + request["worldId"])
         if not world.is_dir() or archive.exists():
             raise UnsafeReset("world is missing or its archive already exists")
+        verify_completed_world(world, status)
         transaction = {"schemaVersion": 1, "serverId": self.server_id,
                        "request": request, "acknowledgement": status}
         atomic_write(self.journal_file, transaction)
@@ -186,8 +212,8 @@ class ResetController:
             self.validate_ack(current_request, status, recovery=True)
         if current_status is not None:
             self.validate_ack(request, current_status, recovery=True)
-            if current_status.get("bootId") != status["bootId"]:
-                raise UnsafeReset("backend boot changed during reset")
+            if any(current_status[key] != status[key] for key in ("bootId", "runnerId", "runnerName", "outcome")):
+                raise UnsafeReset("backend boot or completion changed during reset")
         world = safe_child(self.data_dir, "world")
         archive_dir = safe_child(self.data_dir, "archive")
         archive_dir.mkdir(exist_ok=True)
@@ -197,12 +223,16 @@ class ResetController:
         if world.exists():
             if not world.is_dir():
                 raise UnsafeReset("world is not a directory")
+            # A restored world can differ from the one present at acknowledgement.
+            verify_completed_world(world, status)
             world.rename(archive)
             fsync_directory(archive_dir)
             fsync_directory(self.data_dir)
             log(f"archived completed world {request['worldId']}")
         elif not archive.is_dir():
             raise UnsafeReset("neither the completed world nor its archive exists")
+        else:
+            verify_completed_world(archive, status)
         # A blank level-seed gives the next world an independently random seed.
         update_properties(self.data_dir, {"level-seed": ""})
         for mailbox in (self.request_file, self.status_file,
@@ -228,10 +258,16 @@ class ResetController:
         if status is None:
             raise UnsafeReset("boot-time reset request has no prior acknowledgement")
         self.validate_ack(request, status, recovery=True)
+        # Do not create a transaction for a different or incomplete restored world.
+        verify_completed_world(safe_child(self.data_dir, "world"), status)
         transaction = {"schemaVersion": 1, "serverId": self.server_id,
                        "request": request, "acknowledgement": status}
         atomic_write(self.journal_file, transaction)
         return self.finish(transaction, process_alive=False)
+
+
+BACKEND_PROPERTIES = {"online-mode": "false", "server-port": "25565", "pause-when-empty-seconds": "0",
+                      "server-ip": "", "level-name": "world", "enforce-secure-profile": "false"}
 
 
 def update_properties(data_dir: Path, updates: dict[str, str]) -> None:
@@ -253,6 +289,11 @@ def update_properties(data_dir: Path, updates: dict[str, str]) -> None:
         os.fsync(stream.fileno())
     os.replace(temporary, path)
     fsync_directory(data_dir)
+
+
+def configure_backend(data_dir: Path) -> None:
+    # A paused empty standby cannot publish the heartbeat needed to route its first player.
+    update_properties(data_dir, BACKEND_PROPERTIES)
 
 
 def copy_install(install_dir: Path, data_dir: Path) -> None:
@@ -339,9 +380,7 @@ def run_server(shared_dir: Path, secret: str, memory: str) -> int:
         fsync_directory(controller.network_dir)
         copy_install(Path("/opt/manhunt/server"), controller.data_dir)
         safe_child(controller.data_dir, "eula.txt").write_text("eula=true\n", encoding="utf-8")
-        update_properties(controller.data_dir, {"online-mode": "false", "server-port": "25565",
-                                               "server-ip": "", "level-name": "world",
-                                               "enforce-secure-profile": "false"})
+        configure_backend(controller.data_dir)
         config_dir = safe_child(controller.data_dir, "config", "manhunt")
         config_dir.mkdir(parents=True, exist_ok=True)
         config_file = safe_child(config_dir, "network.json")

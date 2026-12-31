@@ -1,0 +1,19 @@
+name: Manhunt
+main: com.evanchubbuck.manhunt.server.ManhuntPlugin
+version: '${version}'
+api-version: '26.2'
+folia-supported: true
+commands:
+  manhunt:
+    description: Manage a hunt or recover a hunting compass
+    usage: /manhunt [status|start <player>|stop|compass]
+permissions:
+  manhunt.manage:
+    description: Choose the runner and stop hunts
+    default: op
+  manhunt.status:
+    description: Show hunt status
+    default: true
+  manhunt.compass:
+    description: Recover a hunting compass as a hunter
+    default: true

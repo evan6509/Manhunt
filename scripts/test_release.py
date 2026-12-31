@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from deployment_archive import REQUIRED_FILES, create_archive, verify_archive
+from minecraft_target import target, targets
 from package_release import stage
 import publish_release
 from release_version import parse_version, select_version
@@ -26,6 +27,7 @@ OTHER_COMMIT = "b" * 40
 
 def release(tag, target=OTHER_COMMIT, draft=False, prerelease=False):
     return dict(tag_name=tag, target_commitish=target, draft=draft, prerelease=prerelease,
+                published_at=None if draft else "2026-10-13T18:51:57Z",
                 html_url="https://example.invalid/release", assets=[])
 
 
@@ -68,16 +70,33 @@ class VersionTests(unittest.TestCase):
                 parse_version(value)
 
 
+def mod_metadata(minecraft, version):
+    selected = target(minecraft)
+    return dict(id="manhunt", version=f"{version}+mc{minecraft}",
+                depends={"minecraft": minecraft, "java": ">=25",
+                         "fabric-api": selected["fabric_minimum"], "fabricloader": selected["loader_minimum"]},
+                mixins=["manhunt.mixins.json"])
+
+
 class JarTests(unittest.TestCase):
-    def fixture(self, folder, embedded="1.0.1+mc26.2", include_tests=False):
-        jar = Path(folder) / "manhunt-1.0.1+mc26.2.jar"
-        metadata = dict(id="manhunt", version=embedded, depends={"minecraft": "26.2", "java": ">=25", "fabric-api": ">=0.154.2", "fabricloader": ">=0.19.3"},
-                        mixins=["manhunt.mixins.json"])
+    def fixture(self, folder, embedded=None, include_tests=False, minecraft="26.2", dependencies=None, omit=None):
+        metadata = mod_metadata(minecraft, "1.0.1")
+        jar = Path(folder) / f"manhunt-{metadata['version']}.jar"
+        if embedded is not None:
+            metadata["version"] = embedded
+        if dependencies:
+            metadata["depends"].update(dependencies)
         with ZipFile(jar, "w") as archive:
             archive.writestr("fabric.mod.json", json.dumps(metadata))
             for name in ["ManhuntMod", "MinecraftCompat", "ManhuntCommands", "ManhuntState", "ManhuntState$Hunt",
-                         "ManhuntService", "TrackingCompass", "LinkedHardcoreCompat", "ManhuntMixinPlugin",
+                         "ManhuntNetwork", "ManhuntNetwork$Config", "ManhuntNetwork$Bridge",
+                         "ManhuntNetwork$DurableState", "ManhuntState$Completion",
+                         "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                         "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
+                         "ManhuntService", "LinkedRotation", "network/RunnerSelection", "TrackingCompass", "LinkedHardcoreCompat", "ManhuntMixinPlugin",
                          "mixin/LinkedHardcoreDeathMixin", "mixin/LinkedHardcoreTransferMixin"]:
+                if name == omit:
+                    continue
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
             archive.writestr("LICENSE", "MIT License test fixture")
             archive.writestr("manhunt.mixins.json", json.dumps(dict(
@@ -87,6 +106,13 @@ class JarTests(unittest.TestCase):
             if include_tests:
                 archive.writestr("com/evanchubbuck/manhunt/ManhuntGameTests.class", b"test fixture")
         return jar
+
+    def test_missing_rotation_classes(self):
+        for name in ("LinkedRotation", "network/RunnerSelection"):
+            with tempfile.TemporaryDirectory() as folder:
+                self.fixture(folder, omit=name)
+                with self.assertRaisesRegex(ValueError, name):
+                    verify(folder, "1.0.1")
 
     def test_installable_jar_and_sources_exclusion(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -112,7 +138,11 @@ class JarTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(folder, "1.0.1")
     def test_missing_integration_and_bundled_companion_are_rejected(self):
-        for omitted in ["manhunt.mixins.json", "com/evanchubbuck/manhunt/mixin/LinkedHardcoreDeathMixin.class"]:
+        for omitted in ["manhunt.mixins.json", "com/evanchubbuck/manhunt/mixin/LinkedHardcoreDeathMixin.class",
+                        "com/evanchubbuck/manhunt/ManhuntNetwork.class",
+                        "com/evanchubbuck/manhunt/ManhuntNetwork$Bridge.class",
+                        *(f"com/evanchubbuck/manhunt/network/NetworkFiles${name}.class"
+                          for name in ("Phase", "Reservation", "ResetRequest", "StartRequest", "Status"))]:
             with self.subTest(omitted=omitted), tempfile.TemporaryDirectory() as folder:
                 jar = self.fixture(folder)
                 with ZipFile(jar) as archive:
@@ -131,20 +161,31 @@ class JarTests(unittest.TestCase):
 
 
 class VelocityJarTests(unittest.TestCase):
-    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing_shared=False):
+    def fixture(self, folder, embedded="1.0.1+mc26.2", extra=None, main=None, missing=None):
         jar = Path(folder) / "manhunt-velocity-1.0.1+mc26.2.jar"
         metadata = dict(id="manhunt", version=embedded,
                         main=main or "com.evanchubbuck.manhunt.velocity.ManhuntVelocityPlugin")
         with ZipFile(jar, "w") as archive:
             archive.writestr("velocity-plugin.json", json.dumps(metadata))
             archive.writestr("LICENSE", "MIT License test fixture")
-            for name in ["velocity/ManhuntVelocityPlugin", "network/NetworkFiles"]:
-                if missing_shared and name == "network/NetworkFiles":
+            for name in ["velocity/ManhuntVelocityPlugin", "network/NetworkFiles",
+                         "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                         "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
+                         "velocity/RotationCoordinator", "network/RunnerSelection", "velocity/PluginConfig",
+                         "velocity/PluginConfig$Backend", "velocity/ControllerStore", "velocity/ControllerStore$State",
+                         "velocity/ControllerStore$Transition", "velocity/ControllerStore$RetiredWorld"]:
+                if name == missing:
                     continue
                 archive.writestr(f"com/evanchubbuck/manhunt/{name}.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x45")
             if extra:
                 archive.writestr(*extra)
         return jar
+
+    def test_missing_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.fixture(folder, missing="network/RunnerSelection")
+            with self.assertRaisesRegex(ValueError, "RunnerSelection"):
+                verify_plugin(folder, "1.0.1")
 
     def test_velocity_metadata_and_shared_class(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -172,11 +213,15 @@ class VelocityJarTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     verify_plugin(folder, "1.0.1")
 
-    def test_missing_shared_contract_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.fixture(folder, missing_shared=True)
-            with self.assertRaisesRegex(ValueError, "Missing Velocity plugin files"):
-                verify_plugin(folder, "1.0.1")
+    def test_missing_runtime_classes_are_rejected(self):
+        for missing in ["network/NetworkFiles", "network/NetworkFiles$Phase", "network/NetworkFiles$Reservation",
+                        "network/NetworkFiles$ResetRequest", "network/NetworkFiles$StartRequest", "network/NetworkFiles$Status",
+                        "velocity/RotationCoordinator", "network/RunnerSelection",
+                        "velocity/ControllerStore", "velocity/ControllerStore$Transition", "velocity/PluginConfig"]:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as folder:
+                self.fixture(folder, missing=missing)
+                with self.assertRaisesRegex(ValueError, "Missing Velocity plugin files"):
+                    verify_plugin(folder, "1.0.1")
 
     def test_missing_or_multiple_velocity_plugins(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -196,6 +241,15 @@ class DeploymentArchiveTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("EULA=false\n" if name == ".env.example" else "deployment source fixture\n")
         return root
+
+    def test_rotation_sources_are_required(self):
+        for name in ("src/main/java/com/evanchubbuck/manhunt/LinkedRotation.java",
+                     "shared/src/main/java/com/evanchubbuck/manhunt/network/RunnerSelection.java"):
+            with tempfile.TemporaryDirectory() as folder:
+                root = self.fixture(folder)
+                (root / name).unlink()
+                with self.assertRaisesRegex(ValueError, "Missing Docker deployment sources"):
+                    create_archive(root, root / "deployment.zip", "1.0.1")
 
     def test_version_and_executable_permissions_without_runtime_data(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -246,30 +300,18 @@ class DeploymentArchiveTests(unittest.TestCase):
 class ReleaseAssetsTests(unittest.TestCase):
     def fixture(self, folder):
         root = DeploymentArchiveTests().fixture(folder)
-        mod = JarTests().fixture(folder)
-        plugin = VelocityJarTests().fixture(folder)
-        archive = root / "manhunt-docker-1.0.1+mc26.2.zip"
-        create_archive(root, archive, "1.0.1")
-        second = root / "manhunt-1.0.1+mc26.3.jar"
-        with ZipFile(mod) as source, ZipFile(second, 'w') as output:
-            for name in source.namelist():
-                data = source.read(name)
-                if name == 'fabric.mod.json':
-                    metadata = json.loads(data)
-                    metadata['version'] = '1.0.1+mc26.3'
-                    metadata['depends'].update({'minecraft': '26.3', 'fabric-api': '>=0.165.0'})
-                    data = json.dumps(metadata)
-                output.writestr(name, data)
         assets = root / "assets"
         assets.mkdir()
-        for path in (mod, second, plugin, archive):
-            path.rename(assets / path.name)
+        for minecraft in targets():
+            JarTests().fixture(assets, minecraft=minecraft)
+        VelocityJarTests().fixture(assets)
+        create_archive(root, assets / "manhunt-docker-1.0.1+mc26.2.zip", "1.0.1")
         return root, assets
 
     def test_combined_artifacts_and_missing_or_extra_plugin(self):
         with tempfile.TemporaryDirectory() as folder:
             _, assets = self.fixture(folder)
-            self.assertEqual(len(verify_assets(assets, "1.0.1")[0]), 4)
+            self.assertEqual(len(verify_assets(assets, "1.0.1")[0]), 6)
             plugin = assets / "manhunt-velocity-1.0.1+mc26.2.jar"
             plugin.rename(assets / "unexpected.jar")
             with self.assertRaisesRegex(ValueError, "exact release assets"):
@@ -278,39 +320,67 @@ class ReleaseAssetsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exact release assets"):
                 verify_assets(assets, "1.0.1")
 
-    def test_staging_verifies_both_jars_and_deployment(self):
+    @patch.dict(os.environ, INCLUDE_SERVER_PLUGIN="true")
+    def test_combined_release_verifies_server_alongside_every_fabric_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _, assets = self.fixture(folder)
+            with self.assertRaisesRegex(ValueError, "Missing server plugin"):
+                verify_assets(assets, "1.0.1")
+            server = assets / "manhunt-server.jar"
+            with ZipFile(server, "w") as jar:
+                jar.writestr("plugin.yml", "name: Manhunt\nmain: example.Plugin\nversion: '1.0.1'\n")
+                jar.writestr("example/Plugin.class", b"fixture")
+            files, metadata = verify_assets(assets, "1.0.1")
+            self.assertEqual(list(metadata), targets())
+            self.assertEqual(set(files), set(assets.iterdir()))
+            self.assertEqual(len(files), 7)
+            (assets / "manhunt-1.0.1+mc26.4.1.jar").unlink()
+            with self.assertRaisesRegex(ValueError, "exact release assets"):
+                verify_assets(assets, "1.0.1")
+
+    def test_release_rejects_renamed_patch_jar(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _, assets = self.fixture(folder)
+            patch = assets / "manhunt-1.0.1+mc26.4.1.jar"
+            (assets / "manhunt-1.0.1+mc26.4.jar").write_bytes(patch.read_bytes())
+            with self.assertRaisesRegex(ValueError, "embedded version"):
+                verify_assets(assets, "1.0.1")
+
+    def test_staging_verifies_all_jars_and_deployment(self):
         with tempfile.TemporaryDirectory() as folder:
             root, assets = self.fixture(folder)
-            (root / "build/26.3/libs").mkdir(parents=True)
-            (root / "build/libs").mkdir(parents=True)
-            (root / "velocity-plugin/build/libs").mkdir(parents=True)
-            for path in list(assets.glob("*.jar")):
-                directory = "velocity-plugin/build/libs" if "velocity" in path.name else "build/libs"
-                if '+mc26.3' in path.name:
-                    directory = 'build/26.3/libs'
-                path.rename(root / directory / path.name)
+            for path in assets.glob("*.jar"):
+                minecraft = path.stem.split("+mc")[1]
+                if "velocity" in path.name:
+                    directory = root / "velocity-plugin/build/libs"
+                else:
+                    directory = root / ("build/libs" if minecraft == "26.2" else f"build/{minecraft}/libs")
+                directory.mkdir(parents=True, exist_ok=True)
+                path.rename(directory / path.name)
             output = root / "build/release"
-            self.assertEqual(len(stage(root, output, "1.0.1")), 4)
-            self.assertEqual(len(verify_assets(output, "1.0.1")[0]), 4)
+            self.assertEqual(len(stage(root, output, "1.0.1")), 6)
+            self.assertEqual(len(verify_assets(output, "1.0.1")[0]), 6)
             with self.assertRaisesRegex(ValueError, "must be empty"):
                 stage(root, output, "1.0.1")
 
 
 class PublicationTests(unittest.TestCase):
     def run_publication(self, folder, existing=None, corrupt=False, api_failure=False, releases=(),
-                        version="1.0.0", unexpected_download=False):
+                        version="1.0.0", unexpected_download=False, published_override=None, server_plugin=False):
         directory = Path(folder)
-        jar = directory / f"manhunt-{version}+mc26.2.jar"
-        jar.write_bytes(b"verified installable jar fixture")
+        metadata = {mc: mod_metadata(mc, version) for mc in targets()}
+        mods = [directory / f"manhunt-{version}+mc{mc}.jar" for mc in metadata]
+        for mod in mods:
+            mod.write_bytes(f"verified {mod.name}".encode())
         plugin = directory / f"manhunt-velocity-{version}+mc26.2.jar"
         plugin.write_bytes(b"verified velocity plugin fixture")
         deployment = directory / f"manhunt-docker-{version}+mc26.2.zip"
         deployment.write_bytes(b"verified docker deployment fixture")
-        second = directory / f"manhunt-{version}+mc26.3.jar"
-        second.write_bytes(b"verified 26.3 installable jar fixture")
-        build_assets = [jar, second, plugin, deployment]
-        metadata = dict(version=f"{version}+mc26.2", depends={"minecraft": "26.2", "fabricloader": ">=0.19.3",
-                                                      "fabric-api": ">=0.154.2", "java": ">=25"})
+        build_assets = [*mods, plugin, deployment]
+        if server_plugin:
+            server = directory / "manhunt-server.jar"
+            server.write_bytes(b"verified server plugin fixture")
+            build_assets.append(server)
         calls = []
 
         def fake_gh(*args):
@@ -319,6 +389,12 @@ class PublicationTests(unittest.TestCase):
                 if api_failure:
                     raise subprocess.CalledProcessError(1, ["gh", *args])
                 return json.dumps([([existing] if existing else []) + list(releases)])
+            if args == ("api", f"repos/example/manhunt/releases/tags/v{version}"):
+                published = release(f"v{version}", COMMIT)
+                published["assets"] = [dict(name=asset.name, state="uploaded") for asset in
+                                       [*build_assets, directory / "CHANGELOG.md", directory / "SHA256SUMS"]]
+                published.update(published_override or {})
+                return json.dumps(published)
             if args[0] == "api" and "generate-notes" in args[3]:
                 return json.dumps(dict(body="## What's Changed\n- Test change in #1"))
             if args[:2] == ("release", "download"):
@@ -326,12 +402,10 @@ class PublicationTests(unittest.TestCase):
                 for asset in [*build_assets, directory / "CHANGELOG.md", directory / "SHA256SUMS"]:
                     (downloaded / asset.name).write_bytes(asset.read_bytes())
                 if corrupt:
-                    asset = build_assets[corrupt - 1] if isinstance(corrupt, int) else jar
+                    asset = build_assets[corrupt - 1]
                     (downloaded / asset.name).write_bytes(b"corrupted download")
                 if unexpected_download:
                     (downloaded / "unexpected.jar").write_bytes(b"unexpected download")
-            if args[:2] == ("release", "view"):
-                return json.dumps(dict(url="https://example.invalid/release"))
             return ""
 
         env = dict(MANHUNT_VERSION=version, RELEASE_TAG=f"v{version}",
@@ -356,21 +430,55 @@ class PublicationTests(unittest.TestCase):
             download = next(i for i, call in enumerate(calls) if call[:2] == ("release", "download"))
             publish = next(i for i, call in enumerate(calls) if "--draft=false" in call)
             self.assertLess(download, publish)
+            self.assertGreater(calls.index(("api", "repos/example/manhunt/releases/tags/v1.0.0")), publish)
             self.assertIn("--latest", calls[publish])
             self.assertIn("Test change in #1", (Path(folder) / "CHANGELOG.md").read_text())
-            self.assertIn("manhunt-1.0.0+mc26.3.jar", (Path(folder) / "CHANGELOG.md").read_text())
-            self.assertIn("0.165.0", (Path(folder) / "CHANGELOG.md").read_text())
+            self.assertIn("Manhunt 1.0.0 (Minecraft 26.2, 26.3, 26.4, 26.4.1)", creation)
+            changelog = (Path(folder) / "CHANGELOG.md").read_text()
+            for minecraft in targets():
+                name = f"manhunt-1.0.0+mc{minecraft}.jar"
+                line = next(line for line in changelog.splitlines() if name in line)
+                self.assertIn(target(minecraft)["fabric_minimum"], line)
+                self.assertIn(target(minecraft)["loader_minimum"], line)
+                self.assertIn(name, " ".join(creation))
             self.assertIn("Direct commit change", (Path(folder) / "CHANGELOG.md").read_text())
             self.assertIn("SHA256SUMS", " ".join(creation))
             self.assertIn("manhunt-velocity-1.0.0+mc26.2.jar", " ".join(creation))
             self.assertIn("manhunt-docker-1.0.0+mc26.2.zip", " ".join(creation))
             checksums = (Path(folder) / "SHA256SUMS").read_text()
-            self.assertEqual(len(checksums.splitlines()), 5)
+            self.assertEqual(len(checksums.splitlines()), 7)
+            for minecraft in targets():
+                self.assertIn(f"manhunt-1.0.0+mc{minecraft}.jar", checksums)
             self.assertIn("manhunt-velocity", checksums)
             self.assertIn("manhunt-docker", checksums)
 
+    def test_publication_includes_server_without_displacing_velocity_or_docker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            calls = self.run_publication(folder, server_plugin=True)
+            creation = next(call for call in calls if call[:2] == ("release", "create"))
+            notes = (Path(folder) / "CHANGELOG.md").read_text()
+            sums = (Path(folder) / "SHA256SUMS").read_text()
+            for name in ("manhunt-server.jar", "manhunt-velocity-1.0.0+mc26.2.jar", "manhunt-docker-1.0.0+mc26.2.zip"):
+                self.assertIn(str(Path(folder) / name), creation)
+                self.assertIn(name, notes)
+                self.assertIn(name, sums)
+            self.assertIn("Velocity plugin is `manhunt-velocity-", notes)
+            self.assertIn("use `manhunt-docker-", notes)
+            self.assertEqual(len(sums.splitlines()), 8)
+            with self.assertRaisesRegex(ValueError, "differs from the build"):
+                self.run_publication(folder, server_plugin=True, corrupt=7)
+            self.assertFalse(any("--draft=false" in call for call in self.calls))
+
+    def test_publication_requires_a_stable_release_and_all_uploaded_assets(self):
+        for override in (dict(draft=True), dict(prerelease=True), dict(published_at=None),
+                         dict(tag_name="v9.9.9"), dict(assets=[])):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, "published stable release|missing expected assets"):
+                    self.run_publication(folder, published_override=override)
+                self.assertEqual(sum("--draft=false" in call for call in self.calls), 1)
+
     def test_corrupt_download_is_not_published(self):
-        for asset in (1, 2, 3):
+        for asset in range(1, 7):
             with self.subTest(asset=asset), tempfile.TemporaryDirectory() as folder:
                 with self.assertRaisesRegex(ValueError, "differs from the build"):
                     self.run_publication(folder, corrupt=asset)
@@ -423,7 +531,7 @@ class PublicationTests(unittest.TestCase):
     def test_published_rerun_does_not_modify_assets(self):
         existing = release("v1.0.0", COMMIT)
         existing["assets"] = [dict(name=name, state="uploaded") for name in
-                              ["manhunt-1.0.0+mc26.2.jar", "manhunt-1.0.0+mc26.3.jar", "manhunt-velocity-1.0.0+mc26.2.jar",
+                              [*(f"manhunt-1.0.0+mc{mc}.jar" for mc in targets()), "manhunt-velocity-1.0.0+mc26.2.jar",
                                "manhunt-docker-1.0.0+mc26.2.zip", "CHANGELOG.md", "SHA256SUMS"]]
         with tempfile.TemporaryDirectory() as folder:
             calls = self.run_publication(folder, existing=existing, releases=[release("v1.0.1")])

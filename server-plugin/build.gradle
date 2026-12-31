@@ -1,0 +1,77 @@
+plugins { id 'java' }
+
+group = 'com.evanchubbuck.manhunt'
+def defaults = new Properties()
+file('../gradle.properties').withInputStream { defaults.load(it) }
+version = System.getenv('MANHUNT_VERSION') ?: defaults.mod_version
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+
+repositories {
+    mavenCentral()
+    maven {
+        url = 'https://hub.spigotmc.org/nexus/content/repositories/snapshots/'
+        content { includeGroup 'org.spigotmc' }
+    }
+    maven {
+        url = 'https://repo.purpurmc.org/snapshots/'
+        content { includeGroup 'org.purpurmc.purpur' }
+    }
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+}
+
+def apis = [
+    spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-SNAPSHOT',
+    spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT',
+    paper262: 'io.papermc.paper:paper-api:26.2.build.135-stable',
+    paper263: 'io.papermc.paper:paper-api:26.3.build.278-stable',
+    purpur262: 'org.purpurmc.purpur:purpur-api:26.2.build.2633-stable',
+    purpur263: 'org.purpurmc.purpur:purpur-api:26.3.build.2662-stable',
+    folia262: 'dev.folia:folia-api:26.2.build.7-beta',
+    folia263: 'dev.folia:folia-api:26.3.build.31-stable'
+]
+
+sourceSets {
+    folia { compileClasspath += main.output }
+    test {
+        compileClasspath += folia.output
+        java.srcDir 'src/foliaTest/java'
+    }
+}
+
+dependencies {
+    compileOnly apis.spigot262
+    foliaCompileOnly apis.folia262
+    testCompileOnly apis.folia262
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.mockito:mockito-core:5.20.0'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+def pluginVersion = version.toString()
+processResources {
+    inputs.property 'version', pluginVersion
+    filesMatching('plugin.yml') { expand version: pluginVersion }
+}
+
+jar {
+    from sourceSets.folia.output
+    from '../LICENSE'
+}
+
+// Each test process sees exactly one platform API and the packaged plugin.
+apis.each { name, coordinate ->
+    def api = configurations.create(name)
+    dependencies.add(name, coordinate)
+    def suite = name == 'spigot262' ? tasks.named('test') : tasks.register("test${name.capitalize()}", Test)
+    suite.configure {
+        dependsOn jar
+        useJUnitPlatform()
+        maxHeapSize = '256m'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = files(sourceSets.test.output, jar.archiveFile, configurations.testRuntimeClasspath, api)
+        systemProperty 'api', name
+        if (name.startsWith('spigot')) exclude '**/Folia*'
+    }
+    tasks.named('check') { dependsOn suite }
+}

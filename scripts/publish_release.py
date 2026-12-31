@@ -55,26 +55,30 @@ def commit_notes(previous, commit, repository):
 
 
 def write_changelog(path, version, assets, metadata, notes, repository, commit, commits):
-    jar, second, plugin, deployment = assets
-    depends = metadata["depends"]
-    requirements = ", ".join(f"{name} `{depends[key]}`" for key, name in (
-        ("minecraft", "Minecraft"), ("fabricloader", "Fabric Loader"),
-        ("fabric-api", "Fabric API"), ("java", "Java")))
+    plugin, deployment, *server = assets[len(metadata):]
+    requirements = []
+    for minecraft, info in metadata.items():
+        depends = info["depends"]
+        requirements.append(
+            f"- Minecraft {minecraft} uses `manhunt-{info['version']}.jar` with Fabric API `{depends['fabric-api']}` "
+            f"for {minecraft}, Fabric Loader `{depends['fabricloader']}`, and Java `{depends['java']}`.")
+    installs = "\n".join(requirements)
+    server_install = (f"Install `{server[0].name}` in the standalone server's `plugins/` folder. "
+                      f"See [supported servers](https://github.com/{repository}/blob/{commit}/server-plugin/README.md).\n\n"
+                      if server else "")
     path.write_text(
         f"# Manhunt {version}\n\n{notes.strip()}\n\n"
         f"## Commits\n\n{commits}\n\n"
-        f"## Install\n\nDownload `{jar.name}` and put it in the server's `mods` folder.\n\n"
-        f"Requirements for 26.2: {requirements}.\n\n"
-        f"For Minecraft 26.3 use `{second.name}` with Fabric API `>=0.165.0` "
-        f"for 26.3, Fabric Loader `>=0.19.3`, and Java `>=25`. "
-        f"Install only the Fabric JAR matching the server version.\n\n"
-        f"For automatic fresh worlds, use `{deployment.name}`. Extract it, copy `.env.example` "
+        f"## Install\n\nPut only the Fabric JAR matching your server in its `mods` folder.\n\n"
+        f"{installs}\n\n"
+        f"For automatic fresh worlds on Minecraft 26.2, use `{deployment.name}`. Extract it, copy `.env.example` "
         f"to `.env`, accept the Minecraft EULA and set a private forwarding secret there, "
         f"then run `docker compose up -d --build`. "
         f"The archive selects build version `{version}` and includes `docs/DOCKER.md`.\n\n"
         f"The standalone Velocity plugin is `{plugin.name}` for the proxy's `plugins` folder. "
         f"It requires Java 25 and the matching Fabric mod plus Docker rotation controller. "
         f"Use the bundled Docker setup for the complete network.\n\n"
+        f"{server_install}"
         f"Source: [{commit[:7]}](https://github.com/{repository}/commit/{commit}).\n",
         encoding="utf-8")
 
@@ -87,6 +91,15 @@ def verify_downloads(assets, downloaded):
     for asset in assets:
         if (Path(downloaded) / asset.name).read_bytes() != asset.read_bytes():
             raise ValueError(f"Downloaded release asset differs from the build: {asset.name}")
+
+
+def verify_published(release, tag, required):
+    if (release["tag_name"] != tag or release["draft"] or release["prerelease"]
+            or not release.get("published_at")):
+        raise ValueError(f"GitHub did not confirm a published stable release for {tag}")
+    uploaded = {asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"}
+    if missing := required - uploaded:
+        raise ValueError(f"Published release is missing expected assets {sorted(missing)}; leaving it unchanged")
 
 
 def main():
@@ -105,11 +118,9 @@ def main():
         raise ValueError(f"Multiple releases exist for {tag}")
     existing = matches[0] if matches else None
     validate_target(existing, tag_commit(tag), commit)
+    required = {asset.name for asset in build_assets} | {"CHANGELOG.md", "SHA256SUMS"}
     if existing is not None and not existing["draft"]:
-        required = {asset.name for asset in build_assets} | {"CHANGELOG.md", "SHA256SUMS"}
-        uploaded = {asset["name"] for asset in existing["assets"] if asset["state"] == "uploaded"}
-        if not required <= uploaded:
-            raise ValueError("Published release is missing expected assets; leaving it unchanged")
+        verify_published(existing, tag, required)
         print(f"Already published: {existing['html_url']}")
         return
 
@@ -127,7 +138,7 @@ def main():
         f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
         for asset in [*build_assets, changelog]), encoding="utf-8")
     assets = [*build_assets, changelog, checksums]
-    title = f"Manhunt {version} (Minecraft 26.2 and 26.3)"
+    title = f"Manhunt {version} (Minecraft {', '.join(metadata)})"
     if existing is None:
         gh("release", "create", tag, *(str(asset) for asset in assets), "--repo", repository,
            "--title", title, "--notes-file", str(changelog), "--target", commit, "--draft")
@@ -145,12 +156,14 @@ def main():
                           for release in stable_releases(releases))
     latest = "--latest=false" if newer_published else "--latest"
     gh("release", "edit", tag, "--repo", repository, "--draft=false", latest)
-    url = json.loads(gh("release", "view", tag, "--repo", repository, "--json", "url"))["url"]
+    published = json.loads(gh("api", f"repos/{repository}/releases/tags/{tag}"))
+    verify_published(published, tag, required)
+    url = published["html_url"]
     print(f"Published: {url}")
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            summary.write(f"Published [{tag}]({url}) with the Fabric mod, Velocity plugin, "
-                          "Docker source bundle, changelog, and checksums.\n")
+            summary.write(f"Published [{tag}]({url}) with all {len(metadata)} Fabric JARs, Velocity plugin, "
+                          "Docker source bundle, server plugin, changelog, and checksums.\n")
 
 
 if __name__ == "__main__":

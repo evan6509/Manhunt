@@ -22,14 +22,21 @@ REQUIRED_FILES = {
     "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
     "velocity-plugin/build.gradle", "docker/entrypoint.sh", "docker/controller.py",
     "docs/DOCKER.md",
+    "src/main/java/com/evanchubbuck/manhunt/LinkedRotation.java",
+    "shared/src/main/java/com/evanchubbuck/manhunt/network/RunnerSelection.java",
     "src/main/resources/fabric.mod.json",
     "src/main/java/com/evanchubbuck/manhunt/ManhuntMod.java",
+    "src/26.2/java/com/evanchubbuck/manhunt/MinecraftCompat.java",
+    "src/26.3/java/com/evanchubbuck/manhunt/MinecraftCompat.java",
+    "src/26.2/gametest/java/com/evanchubbuck/manhunt/GameTestCommands.java",
+    "src/26.4/gametest/java/com/evanchubbuck/manhunt/GameTestCommands.java",
     "velocity-plugin/src/main/resources/velocity-plugin.json",
     "velocity-plugin/src/main/java/com/evanchubbuck/manhunt/velocity/ManhuntVelocityPlugin.java",
     "shared/src/main/java/com/evanchubbuck/manhunt/network/NetworkFiles.java",
 }
 SOURCE_PREFIXES = (
     "src/main/java/", "src/26.2/java/", "src/26.3/java/", "src/gametest/java/", "src/test/java/",
+    "src/26.2/gametest/java/", "src/26.4/gametest/java/",
     "shared/src/main/java/", "shared/src/test/java/",
     "velocity-plugin/src/main/java/", "velocity-plugin/src/test/java/",
 )

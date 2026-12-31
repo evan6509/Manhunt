@@ -3,6 +3,9 @@ package com.evanchubbuck.manhunt.velocity;
 import com.google.inject.Inject;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.command.CommandExecuteEvent;
+import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.player.KickedFromServerEvent;
+import com.velocitypowered.api.event.player.ServerPostConnectEvent;
 import com.velocitypowered.api.event.player.PlayerChooseInitialServerEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
@@ -61,13 +64,31 @@ public final class ManhuntVelocityPlugin {
         }
     }
 
-    @Subscribe
+    @Subscribe(priority = Short.MIN_VALUE)
     public void beforeConnection(ServerPreConnectEvent event) {
-        var destination = coordinator == null ? java.util.Optional.<com.velocitypowered.api.proxy.server.RegisteredServer>empty()
-                : coordinator.route();
-        // Applies to /server, fallback routing, reconnects, and controller transfers equally.
-        event.setResult(destination.map(ServerPreConnectEvent.ServerResult::allowed)
-                .orElseGet(ServerPreConnectEvent.ServerResult::denied));
+        if (coordinator == null) event.setResult(ServerPreConnectEvent.ServerResult.denied());
+        else coordinator.admit(event);
+    }
+
+    // ServerConnectedEvent runs before Velocity validates the final connection.
+    // Only post-connect (or the request's successful future) establishes arrival.
+    @Subscribe
+    public void connected(ServerPostConnectEvent event) {
+        if (coordinator == null) return;
+        var player = event.getPlayer();
+        player.getCurrentServer().ifPresent(connection -> coordinator.connected(player, connection.getServer()));
+    }
+
+    @Subscribe
+    public void kicked(KickedFromServerEvent event) {
+        if (coordinator != null && event.kickedDuringServerConnect()) {
+            coordinator.rejected(event.getPlayer(), event.getServer());
+        }
+    }
+
+    @Subscribe
+    public void disconnected(DisconnectEvent event) {
+        if (coordinator != null) coordinator.disconnected(event.getPlayer());
     }
 
     @Subscribe
@@ -82,5 +103,6 @@ public final class ManhuntVelocityPlugin {
     @Subscribe
     public void shutdown(ProxyShutdownEvent event) {
         if (poll != null) poll.cancel();
+        if (coordinator != null) coordinator.close();
     }
 }

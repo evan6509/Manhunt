@@ -1,30 +1,36 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.17.14'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
 }
 
 def minecraftTarget = project.minecraft_version
-if (!(minecraftTarget in ['26.2', '26.3'])) {
+if (!(minecraftTarget in project.minecraft_targets.split(','))) {
     throw new GradleException("Unsupported Minecraft target: ${minecraftTarget}")
 }
-def fabricVersion = minecraftTarget == '26.3' ? project.fabric_version_26_3 : project.fabric_version
+def suffix = minecraftTarget == '26.2' ? '' : '_' + minecraftTarget.replace('.', '_')
+def fabricVersion = project.property("fabric_version${suffix}")
+def loaderVersion = project.findProperty("loader_version${suffix}") ?: project.loader_version
 def fabricMinimum = fabricVersion.split('\\+')[0]
-if (minecraftTarget == '26.3') {
-    layout.buildDirectory = file('build/26.3')
+if (minecraftTarget != '26.2') {
+    layout.buildDirectory = file("build/${minecraftTarget}")
 }
 
 def selectedVersion = providers.environmentVariable('MANHUNT_VERSION').getOrElse(project.mod_version)
 if (!(selectedVersion ==~ /(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)/)) {
     throw new GradleException('Mod version must be a number such as 1.0.1')
 }
-version = "${selectedVersion}+mc${project.minecraft_version}"
+ext.manhuntVersion = selectedVersion
+version = "${selectedVersion}+mc${minecraftTarget}"
 group = 'com.evanchubbuck.manhunt'
 base { archivesName = 'manhunt' }
 
 repositories { mavenCentral() }
 
+// Use a single loader across Loom's main and GameTest classpaths for Shared Vitals.
+def combinedTests = project.hasProperty('linkedHardcoreJar') && project.hasProperty('modifierJars')
+def runtimeLoader = combinedTests && minecraftTarget == '26.3' ? '0.19.5' : loaderVersion
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc:fabric-loader:${runtimeLoader}"
     implementation "net.fabricmc.fabric-api:fabric-api:${fabricVersion}"
 }
 
@@ -32,10 +38,10 @@ processResources {
     inputs.property 'version', project.version
     inputs.property 'minecraftTarget', minecraftTarget
     inputs.property 'fabricMinimum', fabricMinimum
-    inputs.property 'loaderVersion', project.loader_version
+    inputs.property 'loaderVersion', loaderVersion
     filesMatching('fabric.mod.json') {
         expand version: project.version, minecraft: minecraftTarget,
-                fabric_minimum: fabricMinimum, loader: project.loader_version
+                fabric_minimum: fabricMinimum, loader: loaderVersion
     }
 }
 
@@ -49,9 +55,12 @@ jar { from('LICENSE') }
 sourceSets {
     main {
         java.srcDir 'shared/src/main/java'
-        java.srcDir "src/${minecraftTarget}/java"
+        // Server-side drops use Prediction.SERVER_ONLY from 26.3 onward.
+        java.srcDir minecraftTarget == '26.2' ? 'src/26.2/java' : 'src/26.3/java'
     }
     gametest {
+        // 26.4 replaced the server dispatcher accessor with ParseBox.
+        java.srcDir minecraftTarget in ['26.2', '26.3'] ? 'src/26.2/gametest/java' : 'src/26.4/gametest/java'
         compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
         runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
     }
@@ -60,21 +69,29 @@ sourceSets {
 // Test against an operator-supplied companion JAR without bundling it in Manhunt.
 def linkedHardcoreJar = providers.gradleProperty('linkedHardcoreJar')
 def linkedHardcoreTests = linkedHardcoreJar.isPresent()
+def inactiveTests = providers.gradleProperty('inactiveManhunt').isPresent()
+if (inactiveTests && !linkedHardcoreTests) throw new GradleException('Inactive tests require -PlinkedHardcoreJar')
+def testSuffix = inactiveTests ? '-inactive' : linkedHardcoreTests ? '-linked-hardcore' : ''
 if (linkedHardcoreTests) {
     dependencies {
         gametestRuntimeOnly files(linkedHardcoreJar.get())
+        if (project.hasProperty('modifierJars')) {
+            gametestRuntimeOnly files(project.property('modifierJars').split(File.pathSeparator))
+        }
         gametestRuntimeOnly "net.fabricmc.fabric-api:fabric-api:${minecraftTarget == '26.2' ? '0.156.0+26.2' : fabricVersion}"
     }
 }
 
 tasks.named('processGametestResources') {
-    inputs.property 'linkedHardcoreTests', linkedHardcoreTests
+    inputs.property 'testSuffix', testSuffix
     filesMatching('fabric.mod.json') {
-        expand test_entrypoint: linkedHardcoreTests ? 'ManhuntLinkedHardcoreGameTests' : 'ManhuntGameTests'
+        expand test_entrypoint: inactiveTests ? 'ManhuntInactiveGameTests' : linkedHardcoreTests ? 'ManhuntLinkedHardcoreGameTests' : 'ManhuntGameTests'
     }
 }
 
 tasks.named('build') { dependsOn ':velocity-plugin:build' }
+
+def gameFixture = layout.buildDirectory.dir("gametest${testSuffix}" + (linkedHardcoreTests ? "-${UUID.randomUUID()}" : ""))
 
 loom {
     mods {
@@ -87,8 +104,30 @@ loom {
             name 'Manhunt Game Tests'
             source sourceSets.gametest
             vmArg '-Dfabric-api.gametest'
-            vmArg "-Dfabric-api.gametest.report-file=${layout.buildDirectory.get()}/gametest${linkedHardcoreTests ? '-linked-hardcore' : ''}-results.xml"
-            runDir "${layout.buildDirectory.get()}/gametest${linkedHardcoreTests ? '-linked-hardcore' : ''}"
+            vmArg "-Dfabric-api.gametest.report-file=${layout.buildDirectory.get()}/gametest${testSuffix}-results.xml"
+            runDir gameFixture.get().asFile.absolutePath
+        }
+    }
+}
+
+// Only seed the isolated companion test instance, never the production server.
+if (linkedHardcoreTests) {
+    def fixture = gameFixture.map { it.dir("config/linkedhardcore") }
+    tasks.named('runGametest') {
+        environment.remove('MANHUNT_HISTORY_DIR')
+        doFirst {
+            def config = fixture.get().asFile
+            config.mkdirs()
+            new File(config, 'config.json').text = groovy.json.JsonOutput.toJson([
+                serverId: 'manhunt-test', ackTimeoutSeconds: 10, transferCountdownSeconds: 5, sidebar: true])
+            def generation = UUID.randomUUID().toString()
+            def run = UUID.randomUUID().toString()
+            new File(config, 'world-generation.json').text = groovy.json.JsonOutput.toJson([
+                schemaVersion: 2, serverId: 'manhunt-test', generationId: generation, runId: run,
+                used: false, ended: false])
+            new File(config, 'modifier.json').text = groovy.json.JsonOutput.toJson([
+                protocolVersion: 5, generationId: generation, runId: run, state: 'ACTIVE',
+                modifier: inactiveTests ? 'none' : 'manhunt'])
         }
     }
 }
